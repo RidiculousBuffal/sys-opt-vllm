@@ -1,6 +1,6 @@
 # 显存受限情况下 LLM 推理服务分层性能优化
 
-## PDF 报告位置
+## 主报告位置
 
 
 - **[系统优化课程报告_512195903121_周立成.pdf](./系统优化课程报告_512195903121_周立成.pdf)**
@@ -36,7 +36,7 @@
 
 > **原始实验数据获取**：
 > - **网盘链接**：https://pan.baidu.com/s/1APkINeHuQMrhheC0NnZeog?pwd=vsft （提取码：`vsft`）
-> - 下载解压后放置于 `sysopt/results/` 即可直接运行 `sysopt/harness/` 下的分析、画图与诊断脚本
+> - 下载解压后放置于 `sysopt/results/` 
 
 ## 2. 实验环境与依赖
 
@@ -67,12 +67,11 @@
 请先使用 `hf download` 下载模型权重，并配置环境变量
 
 ```bash
-# 1. 下载模型权重（需先安装 huggingface_hub：pip install -U huggingface_hub）
+# 1. 下载模型
 hf download Qwen/Qwen2.5-7B-Instruct --local-dir /path/to/models/Qwen2.5-7B-Instruct
-# （可选）若复现第 3.6 节多卡并行实验，还需下载 14B 模型
 hf download Qwen/Qwen3-14B --local-dir /path/to/models/Qwen3-14B
 
-# 2. 进入 sysopt 并导出本机环境变量
+# 2. 配置环境变量
 cd sysopt
 export MODEL_PTH=/path/to/models/Qwen2.5-7B-Instruct
 export VLLM_PY=$(which python)
@@ -83,17 +82,14 @@ export SYSOPT_GPU_B=1
 
 source scripts/env.sh
 
-# 3. 若需运行 LLM 辅助诊断（diagnose.py --planner llm），配置 DeepSeek API Key
 cp .env.example .env
 # 编辑 .env 填入 DEEPSEEK_API_KEY=<your_key>
 
-# 4. （可选）安装 GPU 侧 KV 淘汰策略插件
+# 安装KV Cache 淘汰插件
 pip install -e ../evict_lab
 
-# 5. 创建临时目录（避免 nsys/ncu 写满系统 /tmp）
 mkdir -p ~/tmp results/{raw,nsys,ncu,bundles,ai,reports}
 
-# 6. 检查实验端口是否空闲（vllm serve 默认使用 8085，双实例路由使用 8085 与 8086）
 ss -tlnp | grep -E '8085|8086' || echo "8085/8086 端口空闲"
 ```
 
@@ -134,19 +130,19 @@ python harness/make_workloads.py
 ### 4.2 生命周期拆解与硬件剖析（第 2 章）
 
 ```bash
-# 1. S1~S4 全生命周期五阶段耗时拆解（入口 / 排队 / Prefill / Decode / 返回）
+# 1. 全生命周期五阶段耗时拆解（入口 / 排队 / Prefill / Decode / 返回）
 bash scripts/lifecycle_runs.sh
 python harness/lifecycle_budget.py
 
-# 2. Nsight Systems 运行轨迹采集（剔除模型加载与 CUDA Graph 捕获阶段）
+# 2. Nsight Systems 运行轨迹采集
 bash scripts/nsys_scenario.sh
 python harness/kernel_mix.py
 
-# 3. Nsight Compute 算子微架构剖析（对应代表性 GEMM 形状）
+# 3. Nsight Compute 算子微架构剖析
 bash scripts/ncu_gemm_probe.sh
 python harness/parse_ncu.py
 
-# 4. 主机层对照：NUMA 本地/远端绑定与 CPU 抢核隔离（S5）
+# 4. 主机层对照：NUMA 本地/远端绑定与 CPU 抢核隔离
 bash scripts/e2b_client_isolation.sh
 python harness/e2b_summary.py
 ```
@@ -154,15 +150,15 @@ python harness/e2b_summary.py
 ### 4.3 分层优化实验（第 3 章）
 
 ```bash
-# 1. CPU 内存扩展与准入控制（C1024 无扩展 vs C1024+4G，ARC + store_threshold=2）
+# 1. DRAM拓展实验
 bash scripts/e3_offload.sh
 python harness/e3_summary.py
 
-# 2. 双实例前缀亲和路由（C768+1G 与 C1024+4G 下的轮询 vs 前缀哈希路由）
+# 2. 亲和性路由实验
 bash scripts/routing_ab.sh
 python harness/routing_analysis.py
 
-# 3. 多卡并行切分（Qwen3-14B：TP=2 vs PP=2，并发 1~16 扫描）
+# 3. 多卡并行实验
 bash scripts/parallel_runs.sh
 python harness/parallel_analysis.py
 
@@ -177,10 +173,8 @@ python harness/splitk_ab_analysis.py
 ### 4.4 自动化归一化与混合诊断（第 4 章）
 
 ```bash
-# 1. 将 raw JSONL / Prometheus CSV / perf / numastat / nsys 归一化为统一证据包
 python harness/build_bundles.py
 
-# 2. 规则层诊断与 DeepSeek LLM 归因（仅在有效样本上运行）
 python harness/diagnose.py --planner rule --require-valid --bundle results/bundles/S4_drift.json
 python harness/diagnose.py --planner llm  --require-valid --bundle results/bundles/S4_drift.json
 
