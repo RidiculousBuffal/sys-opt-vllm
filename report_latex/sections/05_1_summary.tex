@@ -1,0 +1,52 @@
+\subsection{优化总结}
+
+本文围绕 vLLM 0.34.1 推理服务，从请求生命周期、GPU 执行轨迹、显存层次、多实例路由、并行切分及算子微架构六个维度完成了系统性的瓶颈定位与优化验证。核心实验的端到端收益汇总见表~\ref{tab:e2e_summary}：
+
+\begin{table}[htbp]
+  \centering
+  \caption{全栈优化与对照实验端到端收益汇总}
+  \label{tab:e2e_summary}
+  \footnotesize
+  \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}p{4.6cm} r r r >{\raggedleft\arraybackslash}X}
+    \toprule
+    优化或对照项 & 命中率变化 & TTFT p50 & TTFT p95 & 输出吞吐 / ITL \\
+    \midrule
+    \texttt{C1024} 无扩展 $\rightarrow$ \texttt{C1024+4G} & \textbf{+7.06\,pp} & $-4.0$\,ms & \textbf{$-58.6$\,ms} & \textbf{+8.6\%} \\
+    GPU 替换策略对比 & $\le 0.6$\,pp & $\sim$ & $\sim$ & $\sim$ \\
+    NUMA 与 CPU 隔离（\texttt{S5}） & 0 & $\sim$ & $\sim$ & $\sim$ \\
+    双实例亲和路由（\texttt{C768+1G}） & \textbf{+2.77\,pp} & $-8.9$\,ms & \textbf{$-12.1$\,ms} & 零命中 $-37\%$ \\
+    双实例亲和路由（\texttt{C1024+4G}） & \textbf{+1.85\,pp} & $-19.4$\,ms & \textbf{$-39.4$\,ms} & \textbf{+4.3\%} \\
+    Qwen3-14B（\texttt{TP=2} 对 \texttt{PP=2}） & $\rightarrow$ & $\downarrow$ & $\downarrow$ & PP 为 TP 的 63.4\%\textasciitilde 71.1\% \\
+    算子层 \texttt{split-K}（\texttt{S3}/\texttt{S2}） & $\rightarrow$ & $-3$/$-49$\,ms & / & \textbf{S3 +6.0\%，S2 +11.0\%} \\
+    \bottomrule
+  \end{tabularx}
+
+  \vspace{3pt}
+  \raggedright\scriptsize 注：$\sim$ 表示处于实验波动范围内；$\rightarrow$ 表示基本一致或无明显变化；$\downarrow$ 表示对应指标更低（\texttt{TP=2} 相比 \texttt{PP=2}）；/ 表示未单独统计。
+\end{table}
+
+将全栈七项优化方案按收益来源、代价与适用场景归纳如表~\ref{tab:schemes}：
+
+\begin{table}[H]
+  \centering
+  \caption{七项分层优化方案对比}
+  \label{tab:schemes}
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \renewcommand{\arraystretch}{1.08}
+  \begin{tabularx}{\textwidth}{>{\raggedright\arraybackslash}l >{\raggedright\arraybackslash}p{3.5cm} >{\raggedright\arraybackslash}p{3.6cm} >{\raggedright\arraybackslash}X}
+    \toprule
+    优化方案 & 主要改善 & 主要代价 & 适用场景 \\
+    \midrule
+    1. 容量与 CPU 内存扩展 & 命中率、TTFT p95 与吞吐 & 主机内存占用与缺页增加 & 活跃工作集大于单卡显存容量 \\
+    2. 准入控制与尾延迟监控 & 显存抢占次数与排队 p95 & 监控与阈值调参成本 & 热点漂移、长尾敏感场景 \\
+    3. 长输入隔离与分块控制 & 长输入 TTFT 与 Decode ITL & 实例拆分与调度复杂度 & 长短请求混合在线推理 \\
+    4. 双实例前缀亲和路由 & 跨实例命中率、零命中率 & 热点不均时负载倾斜风险 & 多副本并行且存在共享前缀 \\
+    5. 多卡模型并行（TP 优先） & 模型可用性与低交互延迟 & 层间 \texttt{all-reduce} 通信开销 & 模型权重超过单卡显存容量 \\
+    6. 算子层 \texttt{split-K} 特化 & Decode GEMM 显存带宽 & 形状绑定、非逐位等价 & CTA 不足的窄形状 Decode GEMM \\
+    7. 规则与 LLM 自动化诊断 & 异构日志定位效率 & 少量特征采集开销 & 持续性能回归与自动化调优 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+总体结论表明：在以单机 GPU 计算与显存带宽为主导的推理服务中，最有效的优化杠杆位于存储层次扩展（CPU 内存扩展与准入控制）、调度排队隔离以及多实例前缀局部性；在部署需要多卡切分的模型时，同机 PCIe 环境下应优先采用张量并行（TP）；在算子层面，仅针对 CTA 不足的特定窄形状 Decode GEMM 做形状特化具备可观收益；而单纯调整 GPU 侧淘汰顺序或主机 NUMA/CPU 绑核几乎不产生端到端回报。

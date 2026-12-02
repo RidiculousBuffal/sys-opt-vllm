@@ -1,0 +1,9 @@
+\subsection{限制}
+
+本文实验结论的适用范围受限于以下四项边界条件：
+\begin{enumerate}
+  \item \textbf{硬件平台与互联拓扑限制}：所有测试均在单机双路 Xeon 服务器与 RTX 3090（\texttt{sm\_86} 架构，82 个 SM，PCIe 互联）上完成。若迁移至配备 NVLink 的节点、跨节点多机集群或其他型号 GPU，TP 与 PP 的通信代价量级会发生变化，且 \texttt{split-K} 的最优切分参数与形状白名单需重新标定。
+  \item \textbf{负载特征与系统瓶颈限制}：本文的负向结论（主机 NUMA 内存绑定与 CPU 隔离无显著收益）与低成本扩展结论（\texttt{memcpy} 仅占 0.046\%）均建立在 GPU-bound 运行状态且 PCIe 未饱和的前提下。若未来业务转向 CPU-bound、高并发内存扩展导致 PCIe 或主机内存带宽打满，相关系统层结论需重新验证。
+  \item \textbf{算子特化范围与数值等价限制}：\texttt{split-K} 内核仅在 $M \le 32$、\texttt{tp\_size=1}、bf16 及指定白名单形状（\texttt{down\_proj}、\texttt{gate\_up}）下生效，Prefill 与短 $K$ 算子一律回退；同时由于归约累加顺序改变，其输出与 \texttt{F.linear} 非逐位等价（长生成存在低边际 token 舍入翻转），不适用于要求严格逐位可复现的场景。
+  \item \textbf{实验规模与未覆盖特性}：多实例路由实验仅验证了双实例与简单取模分发，尚未落地带虚拟节点或有界负载的一致性哈希；并行维度对比仅覆盖两卡两阶段；诊断评估样本规模为 10 组有效样例；此外，cgroup CPU 节流、SSD 三级缓存与投机解码等特性尚未纳入本轮实验范围。
+\end{enumerate}

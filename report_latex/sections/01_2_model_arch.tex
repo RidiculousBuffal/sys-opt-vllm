@@ -1,0 +1,49 @@
+\subsection{模型结构与算子维度特征}
+
+本文主实验采用 Qwen2.5-7B-Instruct，其底层沿用 Qwen2 的密集型 Decoder-only Transformer 架构，但在长上下文与工具调用方面进行了增强；多卡扩展实验则采用体量超出单卡显存的 Qwen3-14B。
+
+结合模型配置（表~\ref{tab:model_arch}），我们可以直接推导出后续章节所需的两个底层定量特征：
+
+（1）单块 KV Cache 显存占用：在 bf16 精度下，单个 token 在每层需要存储 Key 和 Value 两个矩阵，共 4 个 KV 头、每头 128 维、每个元素 2 字节，28 层合计：
+\[
+  2 \times 28 \times 4 \times 128 \times 2\text{\,B} = 56\text{\,KiB/token}
+\]
+按每个物理块 16 个 token 计算，1 个 KV 块占 $16 \times 56\text{\,KiB} = 896\text{\,KiB} = 0.875\text{\,MiB}$，因此 1,024 个 GPU 块正好对应 0.875\,GiB 显存，2,048 个块对应 1.75\,GiB。
+
+（2）线性层 GEMM 矩阵形状与并行度：以每次送入 GPU 的 token 数为 $M$，单层 Transformer 包含四个核心矩阵乘算子：
+\begin{itemize}
+  \item \texttt{qkv\_proj}（QKV 合并投影层）：$[M, 3584] \times [3584, 4608]$，将输入隐状态一次性映射为注意力计算所需的 Query（3,584 维）、Key（512 维）与 Value（512 维）；
+  \item \texttt{o\_proj}（注意力输出投影层）：$[M, 3584] \times [3584, 3584]$，将多头注意力聚合后的结果映射回隐藏层维度；
+  \item \texttt{gate\_up\_proj}（门控与上投影合并层）：$[M, 3584] \times [3584, 37888]$，在 SwiGLU 前馈网络中同步完成门控（gate）与升维（up）两个分支的线性映射（各占 18,944 维）；
+  \item \texttt{down\_proj}（下投影层）：$[M, 18944] \times [18944, 3584]$，将经过 SiLU 门控激活后的 18,944 维高维特征压缩还原为 3,584 维隐藏状态。
+\end{itemize}
+
+\begin{table}[H]
+  \centering
+  \caption{Qwen2.5-7B-Instruct 核心结构参数}
+  \label{tab:model_arch}
+  \begin{tabularx}{\textwidth}{l l >{\raggedright\arraybackslash}X}
+    \toprule
+    结构参数 & 数值 / 配置 & 对系统与算子优化的意义 \\
+    \midrule
+    模型层数 & 28 层 & 决定 KV Cache 总层数与逐层算子调用次数 \\
+    隐藏层维度 & 3,584 & 决定矩阵乘宽度及 \texttt{o\_proj}、\texttt{down\_proj} 的输出通道数 \\
+    MLP 中间维度 & 18,944 & 决定 MLP 层计算量与 \texttt{down\_proj} 的长归约维度 $K$ \\
+    注意力机制 & GQA（28 Q 头 / 4 KV 头，128 维） & KV 头数为 Q 头的 $1/7$，大幅压缩单 token 的 KV 显存 \\
+    位置与归一化 & RoPE + Pre-RMSNorm & 保留 QKV bias；支持最长 128K 上下文与 8K 生成 \\
+    激活函数 & SwiGLU & 合并计算 gate 与 up 投影，总宽度 $2 \times 18,944 = 37,888$ \\
+    词表与嵌入 & BBPE 词表 151,665，不共享词嵌入 & 非词嵌入参数 6.5B，总参数约 7.6B（bf16 约 15.2\,GB） \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+在 decode 阶段，每个并发请求每步只生成 1 个 token，因此 $M$ 通常很小（例如并发 8 时 $M=8$），形成典型的“窄形状矩阵乘”。以 \texttt{down\_proj} 为例，其输出维度 $N=3,584$ 较窄而归约维度 $K=18,944$ 很长，cuBLASLt 按 64 宽度切分输出维度时只能产生 $\lceil 3584 / 64 \rceil = 56$ 个线程块，无法填满 RTX 3090 的 82 个计算核心。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.72\textwidth]{Qwen2.57B.drawio.png}
+  \caption{Qwen2.5-7B-Instruct 模型结构与关键矩阵维度}
+  \label{fig:qwen_arch}
+\end{figure}
+
+而当模型换为 Qwen3-14B（40 层，bf16 权重约 28.6\,GB）时，权重本身已超出单张 24\,GiB 显卡的可用显存，优化焦点也随之从“单卡内 KV 与算子调优”转为“多卡并行切分方式（TP 与 PP）的抉择”。

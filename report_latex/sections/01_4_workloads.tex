@@ -1,0 +1,60 @@
+\subsection{测试负载定义}
+
+vLLM 原生的数据集加载器只截取每段对话的第一轮并随机打乱顺序，会完全破坏多轮对话的上下文前缀复用结构。为此，本文基于真实对话语料与合成微基准统一构造了五类测试负载，编号固定为 \texttt{S1} \textasciitilde\ \texttt{S5}，后文均直接沿用此缩写（表~\ref{tab:workloads}）：
+
+\begin{table}[htbp]
+  \centering
+  \caption{五类测试负载定义与探测目标}
+  \label{tab:workloads}
+  \footnotesize
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabularx}{\textwidth}{l l >{\raggedright\arraybackslash}p{4.3cm} >{\raggedright\arraybackslash}X >{\raggedright\arraybackslash}X}
+    \toprule
+    编号 & 负载类型 & 对应文件与规模 & 特征参数 & 核心探测目标 \\
+    \midrule
+    \texttt{S1} & 长输入短输出 & \texttt{wl\_prefill\_s1.jsonl}\newline（96 请求） & 平均输入 3,027\,token，输出 32\,token & 逼出 Prefill 算力瓶颈与分块预填充同批调度导致的排队、ITL 恶化 \\
+    \texttt{S2} & 短输入长输出 & \texttt{wl\_decode\_s2.jsonl}\newline（64 请求） & 平均输入 77\,token，输出 512\,token & 剥离前缀复用干扰，压测纯 Decode 显存带宽与小矩阵密度 \\
+    \texttt{S3} & 多轮前缀争抢 & \texttt{wl\_lmsys\_m2.jsonl}\newline（400 会话 / 1,476 轮） & 注入 64 段 1,024-token Zipf 分布共享前缀（池 4,096 块） & 核心主负载；评估 KV 命中率、内存扩展与多实例路由 \\
+    \texttt{S4} & 多轮热点漂移 & \texttt{wl\_wildchat\_m3\_drift.jsonl}\newline（400 会话 / 1,582 轮） & 8 个时间窗口（epoch），相邻窗口前缀重叠 50\% & 模拟热点周期性切换，探测显存触顶后的抢占与尾延迟 \\
+    \texttt{S5} & CPU 抢核干扰 & 基于 \texttt{wl\_lmsys\_m2.jsonl}\newline 叠加 CPU 噪声 & 通过 \texttt{cpuset} 在同核或隔离核施加 CPU 争抢 & 验证 NUMA 内存绑定与 CPU 调度隔离在主机侧是否构成瓶颈 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+为直观展示各负载的数据结构，下面分别列出单轮合成负载与多轮对话负载的实际样本形态：
+
+\begin{samplebox}{S1 / 长输入样本（\texttt{wl\_prefill\_s1.jsonl}，单轮）}
+\begin{lstlisting}[language=,numbers=none,frame=none,backgroundcolor={},xleftmargin=0pt,framexleftmargin=0pt,aboveskip=0pt,belowskip=0pt,basicstyle=\ttfamily\scriptsize]
+system : "You are a helpful assistant."
+user   : "[document 0000]\n\n...（从语料拼接的约 3,000 token 长文档）..."   [prompt=3,000, out=32]
+\end{lstlisting}
+\end{samplebox}
+
+\begin{samplebox}{S2 / 长输出样本（\texttt{wl\_decode\_s2.jsonl}，单轮）}
+\begin{lstlisting}[language=,numbers=none,frame=none,backgroundcolor={},xleftmargin=0pt,framexleftmargin=0pt,aboveskip=0pt,belowskip=0pt,basicstyle=\ttfamily\scriptsize]
+user   : "[request 0000] Write a long, detailed essay of about 500 words on the following
+          topic: the history of the printing press..."                        [prompt=49, out=512]
+\end{lstlisting}
+\end{samplebox}
+
+\begin{samplebox}{S3 / S4 多轮共享前缀样本（以 \texttt{S4 epoch 0, shared\_prefix\_id=2} 为例，共 7 轮，此处列前 2 轮）}
+\begin{lstlisting}[language=,numbers=none,frame=none,backgroundcolor={},xleftmargin=0pt,framexleftmargin=0pt,aboveskip=0pt,belowskip=0pt,basicstyle=\ttfamily\scriptsize]
+system    : "... Redundancy, space efficiency, and finally replacement cost are my
+             priorities. can you revise the plan? ..."                        [共 1,024 token 共享前缀]
+user      : "Let A, B, and C be events with Prob[A] = 0.7 Prob[B] = 0.4..."
+assistant : "To find the smallest possible value for P[A \cap B \cap C], we need to look..."
+\end{lstlisting}
+\end{samplebox}
+
+回放客户端据此按 JSONL 中的 \texttt{turns} 字段逐轮串行发送请求（同一会话内第 $t$ 轮必须等待第 $t-1$ 轮返回）：
+
+\begin{samplebox}{回放客户端单条会话 JSON 格式}
+\begin{lstlisting}[language=,numbers=none,frame=none,backgroundcolor={},xleftmargin=0pt,framexleftmargin=0pt,aboveskip=0pt,belowskip=0pt,basicstyle=\ttfamily\scriptsize]
+{"session_id": "wildchat-000002", "shared_prefix_id": 2, "epoch": 0,
+ "messages": [{"role": "system", "content": "..."}, {"role": "user", "content": "..."}],
+ "turns":    [{"end": 2, "out_len": 128, "prompt_tokens": 1075},
+              {"end": 4, "out_len": 128, "prompt_tokens": 1532}]}
+\end{lstlisting}
+\end{samplebox}
+
+其中，\texttt{turns[t].end} 表示第 $t$ 轮在 \texttt{messages} 列表中的截断位置，\texttt{prompt\_tokens} 为累计到该轮的输入长度。因此第 $t$ 轮实际发送的是 \texttt{system} 共享前缀、前 $t-1$ 轮完整问答以及本轮 \texttt{user} 提问，上下文长度随轮次单调递增，贴合真实多轮对话的 KV Cache 增长模式。

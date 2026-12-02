@@ -1,0 +1,68 @@
+\subsection{多卡模型扩展：Qwen3-14B 并行维度选择}
+
+当模型参数规模超出单卡显存容量时，优化问题从单卡缓存与算子转向跨卡并行维度选择。本节以 Qwen3-14B（40 层，bf16 权重约 28.6\,GB）为对象，首先在单张 RTX 3090 上验证容量硬约束：使用 \texttt{--tensor-parallel-size 1} 加载时，显存占用至 23.46 / 23.57\,GiB 时仍缺少 340\,MiB，触发 \texttt{torch.OutOfMemoryError} 退出。
+
+随后在同机 PCIe 互联的 GPU6 与 GPU7 上对比张量并行（\texttt{TP=2}）与流水线并行（\texttt{PP=2}），在 \texttt{S3} 前 40 会话（138 轮，输出上限 128\,token）上扫描客户端并发 $1 \sim 16$。两种并行配置的 KV 池同为 4,416 块（70,656\,token）且全程 0 抢占，同一并发下的前缀命中率完全一致（76.03\%\textasciitilde 87.18\%）：
+
+\begin{lstlisting}[language=bash]
+# TP=2 服务端启动命令（PP=2 将 --tensor-parallel-size 2 --pipeline-parallel-size 1 对调）
+CUDA_VISIBLE_DEVICES=6,7 vllm serve Qwen3-14B \
+  --tensor-parallel-size 2 --pipeline-parallel-size 1 \
+  --enable-prefix-caching --block-size 16 --max-num-seqs 32 --max-model-len 8192 \
+  --no-numa-bind --port 8085
+
+# 客户端并发扫描（依次测试 concurrency = 1, 2, 4, 8, 16）
+python tools/serve_client.py \
+  --workload workloads/wl_lmsys_m2.jsonl --sessions 40 --no-think \
+  --base-url http://127.0.0.1:8085/v1 --concurrency 8 --warmup-sessions 8 --max-tokens-cap 128 \
+  --out results/raw/P_tp2_c8.jsonl
+\end{lstlisting}
+
+并发扫描实测对比见表~\ref{tab:parallel_14b} 与图~\ref{fig:parallel}：
+
+\begin{table}[htbp]
+  \centering
+  \caption{Qwen3-14B 双卡 \texttt{TP=2} 与 \texttt{PP=2} 并发扫描对比}
+  \label{tab:parallel_14b}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{rrrrrrrr}
+    \toprule
+    客户端并发 & TP 吞吐 & PP 吞吐 & PP / TP & TP TTFT p50/p95 & PP TTFT p50/p95 & TP ITL & PP ITL \\
+    \midrule
+    1 & 39.3\,tok/s & 24.9\,tok/s & 63.4\% & 139 / 461\,ms & 168 / 562\,ms & 22.7\,ms & 37.0\,ms \\
+    2 & 68.0\,tok/s & 42.5\,tok/s & 62.5\% & 186 / 492\,ms & 225 / 595\,ms & 24.2\,ms & 41.0\,ms \\
+    4 & 109.6\,tok/s & 72.6\,tok/s & 66.3\% & 192 / 510\,ms & 182 / 589\,ms & 28.6\,ms & 45.3\,ms \\
+    8 & 162.3\,tok/s & 111.7\,tok/s & 68.8\% & 218 / 520\,ms & 181 / 661\,ms & 38.9\,ms & 53.9\,ms \\
+    16 & 217.1\,tok/s & 154.4\,tok/s & 71.1\% & 163 / 616\,ms & 145 / 631\,ms & 44.1\,ms & 59.6\,ms \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.78\textwidth,
+      height=4.8cm,
+      xlabel={客户端并发数},
+      ylabel={输出吞吐（tok/s）},
+      symbolic x coords={1,2,4,8,16},
+      xtick=data,
+      ymin=0, ymax=240,
+      legend style={at={(0.03,0.95)},anchor=north west,draw=none,font=\small},
+      grid=major,
+      grid style={dashed,gray!25},
+      tick label style={font=\small},
+      label style={font=\small}
+    ]
+      \addplot[color=cblue,mark=*,thick] coordinates {(1,39.3) (2,68.0) (4,109.6) (8,162.3) (16,217.1)};
+      \addplot[color=cred,mark=square*,dashed,thick] coordinates {(1,24.9) (2,42.5) (4,72.6) (8,111.7) (16,154.4)};
+      \legend{TP=2,PP=2}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{TP=2 与 PP=2 并发扫描}
+  \label{fig:parallel}
+\end{figure}
+
+实验表明：单机 PCIe 环境下 TP 全面优于 PP。在并发 1\textasciitilde 16 范围内，TP 的吞吐与吐字间隔均显著领先；单并发下 PP 受流水线串行气泡拖累，吞吐仅为 TP 的 63.4\%、ITL 高出 63\%（37.0\,ms 对 22.7\,ms）。随并发从 1 升至 16，PP 相对 TP 的效率比由 63.4\% 升至 71.1\%，但始终未能追平；此外，vLLM 的双批重叠（DBO）机制与 PP 互斥，无法用于填充 PP 的流水线气泡。因此，只有当跨节点互联带宽成为 TP 每层 \texttt{all-reduce} 的严重瓶颈时，才应考虑切换至 PP。

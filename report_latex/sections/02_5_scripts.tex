@@ -1,0 +1,27 @@
+\subsection{实验脚本封装与复现方法}
+
+为避免重复手写冗长的 \texttt{vllm serve} 参数并确保多轮实验口径严格一致，本文将上述底层命令统一封装在 \texttt{sysopt/scripts/} 目录下的参数化脚本中：
+\begin{itemize}
+  \item \texttt{scripts/launch\_server.sh}：将 \texttt{--gpu}、\texttt{--blocks}、\texttt{--cpu-gib}、\texttt{--evict}、\texttt{--threshold}、\texttt{--cpuset}、\texttt{--numactl}、\texttt{--profiler} 等实验自变量拼装为规范的 \texttt{vllm serve} 命令行（支持 \texttt{--dry-run} 预检）；
+  \item \texttt{scripts/replay.sh}：封装 \texttt{tools/serve\_client.py} 并发回放与客户端绑核；
+  \item \texttt{scripts/lifecycle\_runs.sh}、\texttt{scripts/nsys\_scenario.sh}、\texttt{scripts/ncu\_gemm\_probe.sh}、\texttt{scripts/e2b\_client\_isolation.sh}：分别对应本章 2.1\textasciitilde 2.4 节的批量自动化采集与进程回收流程。
+\end{itemize}
+
+使用封装脚本一键复现本章实验的典型命令如下：
+
+\begin{lstlisting}[language=bash]
+cd sysopt
+source scripts/env.sh
+
+# 复现 S3 C1024+4G 服务端与客户端
+bash scripts/launch_server.sh --gpu 6 --port 8085 --blocks 1024 --cpu-gib 4 \
+  --evict arc --threshold 2 --policy lru --max-seqs 8 --cpuset 16-19,48-51
+bash scripts/replay.sh --workload workloads/wl_lmsys_m2.jsonl --port 8085 \
+  --concurrency 8 --warmup 8 --cpuset 20-23,52-55 --out results/raw/L_S3_offload.jsonl
+
+# 批量一键采集生命周期分解、nsys 运行窗口、ncu 采样与 OS 隔离实验
+bash scripts/lifecycle_runs.sh --resume
+bash scripts/nsys_scenario.sh --run S2_decode --workload workloads/wl_decode_s2.jsonl --max-tokens 512
+bash scripts/ncu_gemm_probe.sh
+bash scripts/e2b_client_isolation.sh --resume
+\end{lstlisting}

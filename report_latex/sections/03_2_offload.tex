@@ -1,0 +1,109 @@
+\subsection{CPU 内存扩展与准入控制}
+
+为在不增加 GPU 显存占用的前提下扩大有效缓存容量，本节固定 GPU 侧为 1,024 块（\texttt{C1024}），在 \texttt{S3} 负载下对比纯显存（\texttt{no\_offload}）与引入 4\,GiB 主机内存二级缓存（\texttt{C1024+4G}，CPU 层采用 ARC 策略且准入阈值 \texttt{store\_threshold=2}）的端到端表现。
+
+\begin{lstlisting}[language=bash]
+# 对照组（C1024 无扩展）服务端启动命令
+CUDA_VISIBLE_DEVICES=6 EVICT_LAB_POLICY=lru PYTHONHASHSEED=0 \
+taskset -c 16-19,48-51 vllm serve Qwen2.5-7B-Instruct \
+  --enable-prefix-caching --block-size 16 --max-num-seqs 8 --max-model-len 8192 \
+  --num-gpu-blocks-override 1024 --no-numa-bind --disable-log-requests --port 8085
+
+# 实验组（C1024+4G，启用 4 GiB DRAM 扩展、ARC 淘汰与复用 2 次准入阈值）
+CUDA_VISIBLE_DEVICES=6 EVICT_LAB_POLICY=lru PYTHONHASHSEED=0 \
+taskset -c 16-19,48-51 vllm serve Qwen2.5-7B-Instruct \
+  --enable-prefix-caching --block-size 16 --max-num-seqs 8 --max-model-len 8192 \
+  --num-gpu-blocks-override 1024 --kv-offloading-size 4 --kv-offloading-backend native \
+  --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"eviction_policy":"arc","store_threshold":2}}' \
+  --no-numa-bind --disable-log-requests --port 8085
+
+# 客户端回放（两组一致）
+taskset -c 20-23,52-55 python tools/serve_client.py \
+  --workload workloads/wl_lmsys_m2.jsonl --base-url http://127.0.0.1:8085/v1 \
+  --concurrency 8 --warmup-sessions 8 --max-tokens-cap 128 --out results/raw/E3_offload4g.jsonl
+\end{lstlisting}
+
+两组配置的实测对比见表~\ref{tab:e3_offload}：
+
+\begin{table}[htbp]
+  \centering
+  \caption{CPU 内存扩展与准入控制对比}
+  \label{tab:e3_offload}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lrrrrrrrr}
+    \toprule
+    配置 & CPU 层 & 命中率 & 零命中 & TTFT p50 & TTFT p95 & 吞吐 & 缺页 & \texttt{cache-misses} \\
+    \midrule
+    \texttt{E3\_no\_offload} & 0\,GiB & 77.85\% & 212 & 171.1\,ms & 372.0\,ms & 249.6\,tok/s & 33,025 & 119.4M \\
+    \texttt{E3\_offload4g} & 4\,GiB & \textbf{84.92\%} & \textbf{65} & \textbf{167.1\,ms} & \textbf{313.4\,ms} & \textbf{271.1\,tok/s} & 45,040 & 219.7M \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{minipage}[t]{0.47\textwidth}
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        ybar,
+        width=\textwidth,
+        height=4.8cm,
+        bar width=14pt,
+        symbolic x coords={命中率(\%),TTFT p95(10ms),吞吐(10tok/s)},
+        xtick=data,
+        ymin=0, ymax=100,
+        enlarge x limits=0.25,
+        legend style={at={(0.5,1.05)},anchor=south,legend columns=2,draw=none,font=\footnotesize},
+        grid=major,
+        grid style={dashed,gray!25},
+        tick label style={font=\footnotesize},
+        nodes near coords,
+        nodes near coords style={font=\scriptsize}
+      ]
+        \addplot+[fill=cslate!65,draw=none] coordinates {(命中率(\%),77.9) (TTFT p95(10ms),37.2) (吞吐(10tok/s),25.0)};
+        \addplot+[fill=cblue!80,draw=none] coordinates {(命中率(\%),84.9) (TTFT p95(10ms),31.3) (吞吐(10tok/s),27.1)};
+        \legend{无扩展,4\,GiB 扩展}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{CPU 内存扩展指标对比}
+    \label{fig:e3_bar}
+  \end{minipage}
+  \hfill
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        width=\textwidth,
+        height=4.8cm,
+        xlabel={TTFT（ms）},
+        ylabel={累积概率},
+        xmin=60, xmax=500,
+        ymin=0, ymax=1.02,
+        legend style={at={(0.97,0.05)},anchor=south east,draw=none,font=\footnotesize},
+        grid=major,
+        grid style={dashed,gray!25},
+        tick label style={font=\footnotesize},
+        label style={font=\footnotesize}
+      ]
+        \addplot[color=cslate,dashed,thick] coordinates {
+          (70.2,0.00) (92.0,0.10) (102.2,0.20) (123.7,0.30) (135.4,0.40) (171.1,0.50) (182.7,0.60) (206.5,0.70) (291.9,0.80) (326.2,0.90) (372.0,0.95) (484.3,0.99)
+        };
+        \addplot[color=cblue,thick] coordinates {
+          (67.5,0.00) (91.9,0.10) (103.3,0.20) (123.7,0.30) (136.3,0.40) (167.1,0.50) (175.6,0.60) (191.3,0.70) (215.6,0.80) (287.7,0.90) (313.4,0.95) (404.4,0.99)
+        };
+        \legend{无扩展,4\,GiB 扩展}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{TTFT 累积分布对比}
+    \label{fig:ttft_cdf}
+  \end{minipage}
+\end{figure}
+
+实验结果表明：
+\begin{enumerate}
+  \item \textbf{端到端收益显著}：增加 4\,GiB CPU 内存扩展使前缀命中率提升 7.06 个百分点，零命中请求减少 69\%，TTFT p95 下降 58.6\,ms（$-15.8\%$），输出吞吐提升 8.6\%。
+  \item \textbf{主机侧开销未进入关键路径}：尽管 CPU 缺页增加 36.4\%、\texttt{cache-misses} 增加 84.1\%、EngineCore CPU 时间增加 5.2\%，但结合第 2 章 \texttt{nsys} 结果，\texttt{memcpy} 仅占 GPU kernel 时间的 0.046\%，PCIe 换入延迟完全被计算掩盖。
+  \item \textbf{准入控制避免无效搬运}：在 \texttt{S4} 漂移负载中，GPU KV 触顶 100\% 时扩展层峰值使用率仅为 9.5\%，说明并非所有被淘汰块都值得下沉。通过设置 \texttt{store\_threshold=2}，仅将至少复用过两次的块写入 DRAM，有效控制了无效下沉流量。
+\end{enumerate}

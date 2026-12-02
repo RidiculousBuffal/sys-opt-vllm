@@ -1,0 +1,70 @@
+\subsection{多层数据解析与 \texttt{nsys} 轨迹提取算法}
+
+诊断流水线由 \texttt{harness/build\_bundles.py} 与 \texttt{harness/diagnose.py} 组成，整体数据流如图~\ref{fig:diag_pipe} 所示，执行命令如下：
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}[
+    node distance=0.6cm and 0.9cm,
+    box/.style={draw=cblue!70,fill=cblue!6,rounded corners=3pt,minimum height=0.85cm,align=center,font=\footnotesize,inner sep=5pt},
+    arr/.style={->,thick,color=cslate}
+  ]
+    \node[box] (raw) {异构原始数据\\JSONL / Prom / perf / nsys};
+    \node[box,right=of raw,fill=cgreen!6,draw=cgreen!70] (bundle) {归一化证据包\\\texttt{profile\_bundle.json}};
+    \node[box,right=of bundle,fill=camber!8,draw=camber!80] (rule) {规则排序层\\10 类瓶颈 Top-3};
+    \node[box,right=of rule,fill=cpurple!6,draw=cpurple!70] (llm) {DeepSeek 归因\\脱敏 + 证据引用};
+    \draw[arr] (raw) -- (bundle);
+    \draw[arr] (bundle) -- (rule);
+    \draw[arr] (rule) -- (llm);
+  \end{tikzpicture}
+  \caption{多层指标采集与诊断流水线}
+  \label{fig:diag_pipe}
+\end{figure}
+
+\begin{lstlisting}[language=bash]
+cd sysopt
+# 1) 解析客户端 JSONL、Prometheus CSV、perf、numastat 与 nsys（SQLite + CSV），生成标准证据包
+python harness/build_bundles.py --out-dir results/bundles
+
+# 2) 分别运行规则排序层与 DeepSeek 解释层诊断（强制校验有效性标记）
+python harness/diagnose.py --planner rule --require-valid --bundle results/bundles/S4_drift.json
+python harness/diagnose.py --planner llm  --require-valid --bundle results/bundles/S4_drift.json
+\end{lstlisting}
+
+在异构数据解析中，最核心的是对 \texttt{nsys} 硬件轨迹 的精确提取。\texttt{nsys profile} 采集的原始 \texttt{.nsys-rep} 文件在执行 \texttt{nsys stats} 时，会同步导出 \texttt{.sqlite} 数据库与两份汇总 CSV（\texttt{cuda\_gpu\_kern\_sum.csv} 与 \texttt{cuda\_gpu\_mem\_time\_sum.csv}）。\texttt{build\_bundles.py} 采用“SQLite 定跨度 + CSV 算构成”的联合解析算法（算法~\ref{alg:nsys_parse}）：
+
+\begin{algorithm}[htbp]
+  \caption{\texttt{nsys} 运行轨迹解析与算子归类（\texttt{load\_nsys\_csv}）}
+  \label{alg:nsys_parse}
+  \small
+  \begin{algorithmic}[1]
+    \Require SQLite 数据库 $D_{\text{sqlite}}$，汇总表 $T_{\text{kern}}$、$T_{\text{mem}}$
+    \Ensure $\text{gpu\_busy\_ratio}$、$\text{memcpy\_ratio}$、$\text{kernel\_mix}$、$\text{top\_kernels}$
+    \State $(t_{\min}, t_{\max}) \gets \Call{QuerySpan}{D_{\text{sqlite}}}$ \Comment{查询 \texttt{CUPTI\_ACTIVITY\_KIND\_KERNEL} 最小/最大时间戳}
+    \State $\text{span} \gets (t_{\max} - t_{\min}) / 10^9$ \Comment{真实 GPU 活动跨度（秒），剔除启停空窗}
+    \State $\text{buckets} \gets \{\text{gemm}:0,\ \text{attention}:0,\ \text{kv}:0,\ \text{other}:0\}$；$\text{total\_ns} \gets 0$
+    \For{\textbf{each} $(name, ns, instances) \in T_{\text{kern}}$}
+      \State $\text{total\_ns} \gets \text{total\_ns} + ns$
+      \If{$\Call{Match}{name,\ \{\text{reshape\_and\_cache}, \text{kv\_cache}, \text{cache\_update}\}}$}
+        \State $\text{buckets}[\text{kv}] \mathrel{+}= ns$
+      \ElsIf{$\Call{Match}{name,\ \{\text{flash}, \text{attention}, \text{fmha}\}}$}
+        \State $\text{buckets}[\text{attention}] \mathrel{+}= ns$
+      \ElsIf{$\Call{Match}{name,\ \{\text{gemm}, \text{cutlass}, \text{cublas}, \text{splitkreduce}\}}$}
+        \State $\text{buckets}[\text{gemm}] \mathrel{+}= ns$
+      \Else
+        \State $\text{buckets}[\text{other}] \mathrel{+}= ns$
+      \EndIf
+    \EndFor
+    \State $\text{mem\_ns} \gets \sum_{r \in T_{\text{mem}}} r.\text{total\_ns}$
+    \State $\text{gpu\_busy\_ratio} \gets \min\bigl(1.0,\ (\text{total\_ns} / 10^9) / \text{span}\bigr)$；$\text{memcpy\_ratio} \gets \text{mem\_ns} / \text{total\_ns}$
+    \State $\text{kernel\_mix} \gets \{k: \text{buckets}[k] / \text{total\_ns}\}$；$\text{top\_kernels} \gets \Call{TopK}{T_{\text{kern}},\ 5,\ \text{key}=ns}$
+    \State \Return $(\text{gpu\_busy\_ratio},\ \text{memcpy\_ratio},\ \text{kernel\_mix},\ \text{top\_kernels})$
+  \end{algorithmic}
+\end{algorithm}
+
+对于其余数据源，\texttt{build\_bundles.py} 同步完成三项解析：
+\begin{itemize}
+  \item \textbf{客户端 JSONL}：过滤异常请求后，计算 \texttt{ttft\_p50/p95/p99}、\texttt{itl\_p50}、墙钟吞吐量 \texttt{completion\_tokens / (t\_end\_max - t\_start\_min)}、前缀命中率 \texttt{cached\_tokens / prompt\_tokens} 与零命中占比；
+  \item \textbf{Prometheus CSV}：提取全周期峰值抢占数 \texttt{vllm:num\_preemptions\_total} 与 CPU 扩展层峰值使用率 \texttt{vllm:kv\_offload\_cpu\_cache\_usage\_perc}；
+  \item \textbf{主机计数}：通过正则提取 EngineCore 的 \texttt{task-clock}、\texttt{cache-misses}、\texttt{dTLB-load-misses}、\texttt{page-faults}、\texttt{context-switches}、\texttt{cpu-migrations}，并结合 \texttt{numastat} 汇总远端 NUMA 内存占比 \texttt{remote\_pct}。
+\end{itemize}

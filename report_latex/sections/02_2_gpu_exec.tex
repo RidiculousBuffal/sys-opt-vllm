@@ -1,0 +1,108 @@
+\subsection{GPU 执行侧剖析}
+
+为确认 GPU 内部是否存在算力闲置或特定算子瓶颈，本文在服务端外层挂载 \texttt{nsys profile} 并配合 \texttt{--profiler-config '\{"profiler":"cuda"\}'}，在预热完成后通过 \texttt{/start\_profile} 与 \texttt{/stop\_profile} 接口精准截取 \texttt{S1}\textasciitilde \texttt{S4} 的稳定运行窗口（剔除模型加载与 CUDA Graph 捕获阶段）：
+
+\begin{lstlisting}[language=bash]
+# 服务端：nsys 托管拉起 vllm serve，仅采集 cudaProfilerApi 框定的运行区间
+CUDA_VISIBLE_DEVICES=6 EVICT_LAB_POLICY=lru PYTHONHASHSEED=0 \
+nsys profile --trace=cuda,nvtx,osrt --cuda-graph-trace=node \
+  --capture-range=cudaProfilerApi --capture-range-end=stop --sample=none \
+  --force-overwrite=true -o results/nsys/S2_decode \
+  taskset -c 16-19,48-51 vllm serve Qwen2.5-7B-Instruct \
+    --enable-prefix-caching --block-size 16 --max-num-seqs 8 --max-model-len 8192 \
+    --num-gpu-blocks-override 1024 --kv-offloading-size 4 --kv-offloading-backend native \
+    --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"eviction_policy":"arc","store_threshold":2}}' \
+    --profiler-config '{"profiler":"cuda"}' --no-numa-bind --port 8085
+
+# 窗口控制与统计导出：预热完成后开启采集，回放结束即停止并导出 kernel 汇总
+curl -X POST http://127.0.0.1:8085/start_profile
+taskset -c 20-23,52-55 python tools/serve_client.py --workload workloads/wl_decode_s2.jsonl \
+  --base-url http://127.0.0.1:8085/v1 --concurrency 8 --warmup-sessions 8 --max-tokens-cap 512 \
+  --out results/raw/S2_decode.jsonl
+curl -X POST http://127.0.0.1:8085/stop_profile
+nsys stats --force-export=true --report cuda_gpu_kern_sum,cuda_gpu_mem_time_sum \
+  --format csv -o results/nsys/S2_decode_stats results/nsys/S2_decode.nsys-rep
+\end{lstlisting}
+
+汇总四个运行窗口的各类 CUDA kernel 时间占比见表~\ref{tab:kernel_mix} 与图~\ref{fig:kernel_mix}：
+
+\begin{table}[htbp]
+  \centering
+  \caption{四个运行窗口的 GPU kernel 时间构成}
+  \label{tab:kernel_mix}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lrrrrrrr}
+    \toprule
+    运行窗口 & 窗口时长 & GPU 利用率 & GEMM & Attention & KV 更新 & 其他 & \texttt{memcpy} 占比 \\
+    \midrule
+    \texttt{S3} 前缀争抢 & 63.6\,s & 98.5\% & 90.4\% & 7.1\% & 0.3\% & 2.2\% & 0.046\% \\
+    \texttt{S1} 长输入 & 77.9\,s & 99.8\% & 90.2\% & 6.6\% & 0.1\% & 3.0\% & 0.010\% \\
+    \texttt{S2} 长输出 & 93.8\,s & 99.3\% & 94.3\% & 3.0\% & 0.3\% & 2.4\% & 0.037\% \\
+    \texttt{S4} 热点漂移 & 616.8\,s & 99.1\% & 88.3\% & 9.1\% & 0.2\% & 2.4\% & 0.040\% \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      xbar stacked,
+      width=0.84\textwidth,
+      height=4.4cm,
+      bar width=11pt,
+      xlabel={时间占比（\%）},
+      symbolic y coords={S4,S2,S1,S3},
+      ytick=data,
+      xmin=0, xmax=100,
+      legend style={at={(0.5,1.06)},anchor=south,legend columns=4,draw=none,font=\small},
+      grid=major,
+      grid style={dashed,gray!25},
+      tick label style={font=\small},
+      label style={font=\small}
+    ]
+      \addplot+[fill=cblue!80,draw=none] coordinates {(90.4,S3) (90.2,S1) (94.3,S2) (88.3,S4)};
+      \addplot+[fill=cgreen!80,draw=none] coordinates {(7.1,S3) (6.6,S1) (3.0,S2) (9.1,S4)};
+      \addplot+[fill=camber!85,draw=none] coordinates {(0.3,S3) (0.1,S1) (0.3,S2) (0.2,S4)};
+      \addplot+[fill=cslate!70,draw=none] coordinates {(2.2,S3) (3.0,S1) (2.4,S2) (2.4,S4)};
+      \legend{GEMM,Attention,KV 更新,其他}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{GPU kernel 时间构成}
+  \label{fig:kernel_mix}
+\end{figure}
+
+表~\ref{tab:kernel_mix} 揭示了两个颠覆常规认知的现象：
+\begin{itemize}
+  \item \textbf{GPU 处于高负载运行状态，主机拷贝未进入关键路径}：四个窗口的运行时 GPU 利用率均在 98.5\%\textasciitilde 99.8\% 之间，即使开启 CPU 内存扩展，\texttt{memcpy} 也仅占总 kernel 时间的 0.046\%，主机与显卡间的数据搬运开销完全被计算掩盖。
+  \item \textbf{GEMM 占据绝对主导，Attention 并非瓶颈}：在全部四个场景中，矩阵乘法（GEMM）占用了 88.3\%\textasciitilde 94.3\% 的 GPU 时间，而注意力计算仅占 3.0\%\textasciitilde 9.1\%。\texttt{S1} 与 \texttt{S2} 的核心差异并不在 Attention 占比，而在于 GEMM 的矩阵形状与调用密度：\texttt{S1} 由 \texttt{256$\times$128} 和 \texttt{128$\times$128} 的大块 GEMM 主导，单 kernel 耗时 7\textasciitilde 14\,ms；\texttt{S2} 则由 \texttt{256$\times$64} 和 \texttt{64$\times$64} 的小块 GEMM 主导，单 kernel 仅 0.18\textasciitilde 0.36\,ms，高密度小 kernel 启动与权重重复读取才是其主要成本。
+\end{itemize}
+
+进一步使用 \texttt{ncu} 对代表性算子做微架构采样（跳过前 3 次预热启动，抓取第 4 次稳定执行）：
+
+\begin{lstlisting}[language=bash]
+CUDA_VISIBLE_DEVICES=6 ncu --set full --kernel-name regex:"gemm|flash|reshape_and_cache" \
+  --launch-skip 3 --launch-count 1 -o results/ncu/NCU1 python harness/gemm_ncu.py
+\end{lstlisting}
+
+采样得到的 GEMM 与 Attention 算子微架构指标见表~\ref{tab:ncu_probe}，均呈现高寄存器占用与低占用率（occupancy）特征：
+
+\begin{table}[htbp]
+  \centering
+  \caption{代表性算子 \texttt{ncu} 微架构采样指标}
+  \label{tab:ncu_probe}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    Kernel 名称 & 单次耗时 & 活跃 SM 利用率 & DRAM 带宽占比 & Occupancy & 寄存器 & 调度波次 \\
+    \midrule
+    \texttt{ampere 256$\times$128 GEMM} & 5.08\,ms & 45.6\% & 13.4\% & 16.67\% & 222 & 14.05 \\
+    \texttt{flash\_fwd\_splitkv} & 56.45\,\textmu s & 32.8\% & 5.4\% & 15.95\% & 178 & 6.24 \\
+    \texttt{reshape\_and\_cache} & 3.81\,\textmu s & 6.4\% & 0.9\% & 86.70\% & 40 & 1.04 \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+需要指出的是，表~\ref{tab:ncu_probe} 中的活跃 SM 利用率反映的是单个活跃计算单元内部的流水线占用比。第 3.5 节将结合 Roofline 模型进一步评估各形状 GEMM 的整卡算力与带宽上限，并定位出 Decode 窄形状 GEMM 真正存在的核心闲置空间。

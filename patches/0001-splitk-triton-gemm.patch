@@ -1,0 +1,236 @@
+From ca0b2e88783ca3efba8d1d9ff83e4391dafb04ce Mon Sep 17 00:00:00 2001
+From: sysopt <sysopt@local>
+Date: Mon, 30 Nov 2026 20:29:59 +0800
+Subject: [PATCH] Add opt-in split-K Triton GEMM for skinny decode shapes
+
+down_proj (3584x18944) and gate_up (37888x3584) at M<=32 run a two-stage
+split-K kernel; other shapes fall back to F.linear. Guarded by
+VLLM_SPLITK_GEMM=1, TP=1 only, and CUDA-graph safe (static dispatch
+conditions, cached fp32 workspace).
+
+M2: 215.5 -> 228.3 tok/s (+6.0%), ITL 28.31 -> 27.07 ms.
+S2: 393.1 -> 436.4 tok/s (+11.0%), ITL 20.1 -> 18.1 ms.
+---
+ vllm/envs.py                              |   4 +
+ vllm/model_executor/layers/splitk_gemv.py | 168 ++++++++++++++++++++++
+ vllm/model_executor/layers/utils.py       |   7 +
+ 3 files changed, 179 insertions(+)
+ create mode 100644 vllm/model_executor/layers/splitk_gemv.py
+
+diff --git a/vllm/envs.py b/vllm/envs.py
+index 9837f6a2d1..920bb5c799 100644
+--- a/vllm/envs.py
++++ b/vllm/envs.py
+@@ -125,6 +125,9 @@ if TYPE_CHECKING:
+     VLLM_USE_MEGA_AOT_ARTIFACT: bool = False
+     VLLM_COMPILE_ON_ONE_RANK: bool = False
+     VLLM_USE_TRITON_AWQ: bool = False
++    # Opt-in split-K Triton GEMM for skinny decode shapes (see
++    # vllm/model_executor/layers/splitk_gemv.py).
++    VLLM_SPLITK_GEMM: bool = False
+     VLLM_FASTSAFETENSORS_QUEUE_SIZE: int = 0
+     VLLM_TRITON_FORCE_FIRST_CONFIG: bool = False
+     VLLM_TRITON_JIT_WARMUP_NUM_THREADS: int = 4
+@@ -1249,6 +1252,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
+     ),
+     # If set, vLLM will use Triton implementations of AWQ.
+     "VLLM_USE_TRITON_AWQ": lambda: bool(int(os.getenv("VLLM_USE_TRITON_AWQ", "0"))),
++    "VLLM_SPLITK_GEMM": lambda: bool(int(os.getenv("VLLM_SPLITK_GEMM", "0"))),
+     # If set, monkey-patch triton.runtime.autotuner.Autotuner.run to skip
+     # benchmarking and select the first valid config (walking past invalid
+     # ones). Used to eliminate autotuning variability when measuring kernel
+diff --git a/vllm/model_executor/layers/splitk_gemv.py b/vllm/model_executor/layers/splitk_gemv.py
+new file mode 100644
+index 0000000000..261e83ae86
+--- /dev/null
++++ b/vllm/model_executor/layers/splitk_gemv.py
+@@ -0,0 +1,168 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Split-K Triton GEMM for skinny decode shapes.
++
++Motivation: at M<=16, cuBLASLt launches only 56 CTAs for N=3584 on an 82-SM
++RTX 3090, leaving 26 SMs idle. Splitting K by 2 fills the GPU and raises
++effective bandwidth from ~719 GB/s to ~842 GB/s for down_proj.
++
++Only enabled explicitly via VLLM_SPLITK_GEMM=1 and only for the (N, K)
++shapes measured to win; everything else falls back to F.linear.
++"""
++from __future__ import annotations
++
++import os
++
++import torch
++import triton
++import triton.language as tl
++
++from vllm.logger import init_logger
++from vllm.utils.torch_utils import direct_register_custom_op
++
++logger = init_logger(__name__)
++_LOGGED: set[tuple[int, int]] = set()
++
++# (N, K) -> (BLOCK_N, BLOCK_K, SPLIT_K, num_warps, num_stages)
++_CONFIGS: dict[tuple[int, int], tuple[int, int, int, int, int]] = {
++    (3584, 18944): (64, 128, 2, 4, 3),   # down_proj, 1.17x vs cuBLASLt
++    (37888, 3584): (64, 128, 1, 4, 3),   # gate_up_proj (gate+up), 1.16x
++}
++_MAX_M = 32
++_WS: dict[tuple[int, int, int, int], torch.Tensor] = {}
++
++
++@triton.jit
++def _splitk_kernel(
++    A, W, Part,
++    M, N, K,
++    stride_am, stride_ak,
++    stride_wn, stride_wk,
++    stride_ps, stride_pm, stride_pn,
++    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
++    SPLIT_K: tl.constexpr,
++):
++    pid_n = tl.program_id(0)
++    pid_s = tl.program_id(1)
++
++    offs_m = tl.arange(0, BLOCK_M)
++    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
++
++    k_per = tl.cdiv(tl.cdiv(K, SPLIT_K), BLOCK_K) * BLOCK_K
++    k_start = pid_s * k_per
++    k_end = tl.minimum(k_start + k_per, K)
++
++    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
++    for k0 in range(k_start, k_end, BLOCK_K):
++        offs_k = k0 + tl.arange(0, BLOCK_K)
++        kmask = offs_k < k_end
++        a = tl.load(
++            A + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
++            mask=(offs_m[:, None] < M) & kmask[None, :],
++            other=0.0,
++        )
++        w = tl.load(
++            W + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
++            mask=(offs_n[:, None] < N) & kmask[None, :],
++            other=0.0,
++        )
++        acc += tl.dot(a, tl.trans(w))
++
++    tl.store(
++        Part + pid_s * stride_ps + offs_m[:, None] * stride_pm + offs_n[None, :] * stride_pn,
++        acc,
++        mask=(offs_m[:, None] < M) & (offs_n[None, :] < N),
++    )
++
++
++@triton.jit
++def _reduce_kernel(
++    Part, Out, M, N, SPLIT_K: tl.constexpr,
++    stride_ps, BLOCK: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    offs = pid * BLOCK + tl.arange(0, BLOCK)
++    mask = offs < M * N
++    acc = tl.zeros((BLOCK,), dtype=tl.float32)
++    for s in range(SPLIT_K):
++        acc += tl.load(Part + s * stride_ps + offs, mask=mask, other=0.0)
++    tl.store(Out + offs, acc.to(tl.bfloat16), mask=mask)
++
++
++def _workspace(split_k: int, m: int, n: int, device: torch.device) -> torch.Tensor:
++    key = (split_k, m, n, device.index or 0)
++    ws = _WS.get(key)
++    if ws is None:
++        ws = torch.empty(split_k, m, n, device=device, dtype=torch.float32)
++        _WS[key] = ws
++    return ws
++
++
++def splitk_gemm(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor | None:
++    """Return the split-K result, or None when this shape is not supported."""
++    m, k = x.shape
++    n = weight.shape[0]
++    cfg = _CONFIGS.get((n, k))
++    if cfg is None or m > _MAX_M:
++        return None
++    if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
++        return None
++    if not weight.is_contiguous():
++        return None
++
++    if (n, k) not in _LOGGED:
++        logger.info("split-K Triton GEMM active for N=%d K=%d (M=%d)", n, k, m)
++        _LOGGED.add((n, k))
++
++    bn, bk, split_k, warps, stages = cfg
++    bm = max(16, triton.next_power_of_2(m))
++    part = _workspace(split_k, m, n, x.device)
++    out = torch.empty(m, n, device=x.device, dtype=torch.bfloat16)
++
++    grid = (triton.cdiv(n, bn), split_k)
++    _splitk_kernel[grid](
++        x, weight, part,
++        m, n, k,
++        x.stride(0), x.stride(1),
++        weight.stride(0), weight.stride(1),
++        part.stride(0), part.stride(1), part.stride(2),
++        BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, SPLIT_K=split_k,
++        num_warps=warps, num_stages=stages,
++    )
++    nelem = m * n
++    _reduce_kernel[(triton.cdiv(nelem, 1024),)](
++        part, out, m, n, split_k,
++        part.stride(0),
++        BLOCK=1024, num_warps=4,
++    )
++    return out
++
++
++def splitk_gemm_impl(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    out = splitk_gemm(x, weight)
++    if out is None:
++        return torch.nn.functional.linear(x, weight)
++    return out
++
++
++def splitk_gemm_fake(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
++    return x.new_empty((*x.shape[:-1], weight.shape[0]))
++
++
++direct_register_custom_op(
++    op_name="splitk_unquantized_gemm",
++    op_func=splitk_gemm_impl,
++    fake_impl=splitk_gemm_fake,
++)
++
++
++def splitk_enabled_for(layer: torch.nn.Module, x: torch.Tensor, weight: torch.Tensor) -> bool:
++    if os.environ.get("VLLM_SPLITK_GEMM") != "1":
++        return False
++    # Keep this check free of symbolic shapes: torch.compile traces this
++    # function, and `x.shape[0] <= 32` would be baked into the graph.
++    # The token-count check lives in splitk_gemm() at runtime.
++    if x.dim() != 2 or not x.is_cuda or x.dtype != torch.bfloat16:
++        return False
++    if getattr(layer, "tp_size", 1) != 1:
++        return False
++    return (weight.shape[0], weight.shape[1]) in _CONFIGS
+diff --git a/vllm/model_executor/layers/utils.py b/vllm/model_executor/layers/utils.py
+index f3d693d8ca..f04a247f7f 100644
+--- a/vllm/model_executor/layers/utils.py
++++ b/vllm/model_executor/layers/utils.py
+@@ -625,6 +625,13 @@ def cuda_unquantized_gemm(
+     weight: torch.Tensor,
+     bias: torch.Tensor | None = None,
+ ) -> torch.Tensor:
++    # Split-K Triton path for skinny decode shapes (opt-in, measured shapes).
++    if bias is None:
++        from vllm.model_executor.layers.splitk_gemv import splitk_enabled_for
++
++        if splitk_enabled_for(layer, x, weight):
++            return torch.ops.vllm.splitk_unquantized_gemm(x, weight)
++
+     # The op picks the config from the token count at runtime, so the choice
+     # stays out of the compiled graph.
+     if (
+-- 
+2.43.0
+

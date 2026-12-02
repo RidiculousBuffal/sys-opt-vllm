@@ -1,0 +1,62 @@
+\subsection{指标体系与分层观测方法}
+
+本文的端到端核心评估指标定义如表~\ref{tab:metrics_def} 所示：
+
+\begin{table}[htbp]
+  \centering
+  \caption{端到端核心评估指标定义}
+  \label{tab:metrics_def}
+  \begin{tabularx}{\textwidth}{l X l}
+    \toprule
+    指标名称 & 定义与统计口径 & 采集位置 \\
+    \midrule
+    首字延迟（TTFT） & 请求发出至收到首个输出 token 的时间，统计 p50 / p95 / p99 & 客户端 \\
+    吐字间隔（ITL） & 相邻输出 token 间隔的均值，统计 p50 & 客户端 \\
+    输出吞吐量 & 总输出 token 数除以请求窗口墙钟时间 & 客户端 \\
+    前缀命中率 & \texttt{cached\_tokens / prompt\_tokens} & 服务端 usage \\
+    零命中请求数 & \texttt{cached\_tokens = 0} 的请求总数 & 客户端 \\
+    抢占次数 & \texttt{num\_preemptions\_total} 累计值 & 服务端 \texttt{/metrics} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+为进一步拆解端到端时延的内部构成，本文采集 vLLM 服务端的逐请求内部时间戳（\texttt{queue\_time\_ms}、\texttt{time\_to\_first\_token\_ms}、\texttt{generation\_time\_ms}），将一次请求的完整生命周期分解为五个阶段：
+\begin{align*}
+  \mathrm{TTFT}_{\text{client}} &= T_{\text{ingress}} + T_{\text{queue}} + T_{\text{prefill}} \\
+  T_{\text{e2e}} &= \mathrm{TTFT}_{\text{client}} + T_{\text{decode}} + T_{\text{egress}}
+\end{align*}
+其中，$T_{\text{ingress}}$ 为入口与分词残差，$T_{\text{queue}}$ 对应引擎排队时间（\texttt{queue\_time\_ms}），$T_{\text{prefill}}$ 对应 Prefill 计算时间（\texttt{time\_to\_first\_token\_ms}\footnote{vLLM 内部字段 \texttt{time\_to\_first\_token\_ms} 自请求被调度器选中（\texttt{scheduled}）上卡起计时，至生成首个 token 为止，不含排队与分词开销，因此对应纯 Prefill 计算阶段。}），$T_{\text{decode}}$ 对应 Decode 生成时间（\texttt{generation\_time\_ms}），$T_{\text{egress}}$ 为返回网络残差。五个阶段的时间线关系如图~\ref{fig:lifecycle_gantt} 所示。
+
+\begin{figure}[H]
+  \centering
+  \begin{tikzpicture}[font=\footnotesize]
+    % 五个连续阶段块
+    \fill[cslate!25,draw=cslate,thick] (0,0) rectangle (1.8,0.75) node[pos=.5,text=black] {1. 入口/分词};
+    \fill[camber!25,draw=camber,thick] (1.8,0) rectangle (3.6,0.75) node[pos=.5,text=black] {2. 引擎排队};
+    \fill[cred!25,draw=cred,thick]     (3.6,0) rectangle (5.6,0.75) node[pos=.5,text=black] {3. Prefill};
+    \fill[cblue!25,draw=cblue,thick]   (5.6,0) rectangle (10.6,0.75) node[pos=.5,text=black] {4. Decode 逐字生成};
+    \fill[cgreen!25,draw=cgreen,thick] (10.6,0) rectangle (12.0,0.75) node[pos=.5,text=black] {5. 返回};
+
+    % 关键时间点标注
+    \draw[dashed,gray] (0,-0.15) -- (0,1.45);
+    \draw[dashed,gray] (5.6,-0.15) -- (5.6,1.25);
+    \draw[dashed,gray] (12.0,-0.15) -- (12.0,1.45);
+    \node[below] at (0,-0.15) {请求发出};
+    \node[below] at (5.6,-0.15) {首字返回};
+    \node[below] at (12.0,-0.15) {末字返回};
+
+    % TTFT 与 E2E 跨度箭头
+    \draw[<->,thick,ECNUBlue] (0,1.05) -- (5.6,1.05) node[midway,fill=white,inner sep=2pt] {客户端 TTFT};
+    \draw[<->,thick,ECNURed]  (0,1.45) -- (12.0,1.45) node[midway,fill=white,inner sep=2pt] {端到端总耗时（e2e）};
+  \end{tikzpicture}
+  \caption{请求生命周期五阶段示意}
+  \label{fig:lifecycle_gantt}
+\end{figure}
+
+在采集手段上，每次实验同步收集四类数据：
+\begin{enumerate}
+  \item \textbf{客户端请求日志}：默认并发 8 路，预热 8 个会话后开始记录逐请求时延与 token 明细；
+  \item \textbf{服务端 1\,Hz 监控}：抓取 \texttt{/metrics} 中的 KV 使用率、排队请求数、抢占计数与扩展层使用率；
+  \item \textbf{CPU 硬件计数}：通过 \texttt{perf stat -p <EngineCore>} 记录 CPU 时间、Cache 缺失、dTLB 缺失、缺页与核间迁移；
+  \item \textbf{GPU 硬件轨迹}：通过 vLLM 的 \texttt{/start\_profile} 与 \texttt{/stop\_profile} 端点配合 \texttt{nsys} 仅截取稳定运行推理窗口（剔除模型加载与 CUDA Graph 捕获阶段），并对代表性算子使用 \texttt{ncu} 做微架构剖析。
+\end{enumerate}

@@ -1,0 +1,153 @@
+\subsection{算子层优化：Roofline 分析与 split-K 内核}
+
+\subsubsection*{3.5.1 Roofline 基准与 NCU 微架构分析}
+
+针对第 2 章表~\ref{tab:ncu_probe} 中 \texttt{ncu} 采集到的算子指标，本节首先通过微基准 \texttt{harness/gemm\_roofline.py} 测得 RTX 3090 的实际硬件上限为 75.3\,TFLOPS（bf16 算力）与 886\,GB/s（HBM 显存带宽）。对 \texttt{S1} 与 \texttt{S2} 场景做整卡聚合效率折算：
+\begin{itemize}
+  \item \texttt{S1} Prefill（4,046\,prompt tok/s）折算有效算力约 57.5\,TFLOPS，已达硬件实测上限的 76\%；
+  \item \texttt{S2} Decode（393\,tok/s，并发 8）折算有效显存带宽约 747\,GB/s，已达硬件实测上限的 84\%。
+\end{itemize}
+
+进一步对 5 个代表性矩阵形状重采 \texttt{ncu}（表~\ref{tab:ncu_shapes}，Decode 取 $M=8$，Prefill 取 $M=3027$）：
+
+\begin{table}[htbp]
+  \centering
+  \caption{五个代表性 GEMM 形状的 \texttt{ncu} 微架构采样}
+  \label{tab:ncu_shapes}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lrrrrr}
+    \toprule
+    算子形状 & 线程块数 & 活跃 SM Tensor 占比 & DRAM 带宽占比 & 整卡有效算力 & L2 命中 \\
+    \midrule
+    \texttt{o\_proj} \texttt{3584$\times$3584} & 56 & 45.2\% & 63.5\% & 4.3\,TFLOPS & 12.0\% \\
+    \texttt{qkv\_proj} \texttt{4608$\times$3584} & 72 & 44.5\% & 76.0\% & 5.2\,TFLOPS & 11.8\% \\
+    \texttt{gate\_up} \texttt{18944$\times$3584}（半宽） & 296 & 44.1\% & 79.1\% & 5.7\,TFLOPS & 11.3\% \\
+    \texttt{down\_proj} \texttt{3584$\times$18944} & 56 & 48.4\% & 66.7\% & 4.8\,TFLOPS & 11.1\% \\
+    \texttt{prefill gate\_up} \texttt{3027$\times$18944} & 1,920 & 49.0\% & 11.4\% & 55.5\,TFLOPS & 93.5\% \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+由表~\ref{tab:ncu_shapes} 可知，\texttt{ncu} 中的 Tensor 利用率是指活跃 SM 内部计算流水线的占用比，而非整卡利用率。Prefill 已达 71\%\textasciitilde 76\% 的算力上限，优化空间极窄；而在 Decode 阶段，受限的是 HBM 显存带宽，其中 \texttt{o\_proj} 与 \texttt{down\_proj} 的 DRAM 带宽占比最低（63.5\%\textasciitilde 66.7\%），根本原因在于输出维度 $N=3,584$ 导致 cuBLASLt 按 64 宽度仅切出 $\lceil 3584/64 \rceil = 56$ 个线程块（CTA），无法填满 RTX 3090 的 82 个 SM，造成 26 个 SM 闲置。
+
+\subsubsection*{3.5.2 两阶段 split-K Triton 内核设计与微基准}
+
+针对 CTA 不足的窄形状 Decode GEMM，本文在独立 worktree 分支 \texttt{opt/splitk} 中基于 Triton 实现了两阶段 split-K 内核（\texttt{torch.ops.vllm.splitk\_unquantized\_gemm}）：（1）主内核沿归约维度 $K$ 切分为 $S$ 段，网格维度为 $(\lceil N/B_N \rceil, S)$，固定 $B_N=64$、$B_K=128$、$B_M \in \{16, 32\}$，将部分和写入 fp32 中间缓冲 $[S, M, N]$；（2）归约内核按固定顺序对 $S$ 份部分和累加并转回 bf16，避免浮点原子加带来的非确定性。
+
+对 \texttt{down\_proj} 取 $S=2$，将 CTA 数从 56 提升至 112 以覆盖全部 82 个 SM；对实际合并宽度为 \texttt{37888$\times$3584} 的 \texttt{gate\_up} 取 $S=1$（已有 592 个 CTA），依靠更紧凑的分块加载获取带宽收益。微基准（$M=8$）实测见表~\ref{tab:splitk_micro}：
+
+\begin{table}[htbp]
+  \centering
+  \caption{split-K 内核微基准性能对比（$M=8$）}
+  \label{tab:splitk_micro}
+  \begin{tabular}{llrrl}
+    \toprule
+    算子形状 & cuBLASLt 基线 & split-K 内核 & 加速比 & 策略选择 \\
+    \midrule
+    \texttt{down\_proj} \texttt{3584$\times$18944} & 189.4\,\textmu s / 719\,GB/s & \textbf{161.8\,\textmu s / 842\,GB/s} & \textbf{1.17$\times$} & 启用（\texttt{S=2}） \\
+    \texttt{gate\_up} \texttt{37888$\times$3584} & 368.9\,\textmu s / 738\,GB/s & \textbf{318.4\,\textmu s / 855\,GB/s} & \textbf{1.16$\times$} & 启用（\texttt{S=1}） \\
+    \texttt{o\_proj} \texttt{3584$\times$3584} & 42.0\,\textmu s / 615\,GB/s & 55.3\,\textmu s / 467\,GB/s & 0.76$\times$ & 拒绝回退 \\
+    \texttt{qkv\_proj} \texttt{4608$\times$3584} & 46.1\,\textmu s / 720\,GB/s & 56.3\,\textmu s / 589\,GB/s & 0.82$\times$ & 拒绝回退 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\texttt{o\_proj} 与 \texttt{qkv\_proj} 由于 $K$ 仅为 3,584，切分后两次启动与写回代价超过带宽收益，因此引擎分派层通过形状白名单对其自动回退至 \texttt{F.linear}。在集成 \texttt{torch.compile} 与 CUDA Graph（成功捕获 $M=1,2,4,8,16$）时需注意两条工程约束：符号维度判断（$M \le 32$）必须置于 custom op 内部运行时完成，否则 AOT 追踪会将其固化为常量；日志输出亦不能写入被追踪的分派函数中。
+
+\subsubsection*{3.5.3 端到端收益与数值一致性边界}
+
+通过环境变量 \texttt{VLLM\_SPLITK\_GEMM=1} 启用 split-K 内核，在 \texttt{C1024} 无扩展配置下对 \texttt{S3}（前 40 会话 / 138 轮，3 轮基线 + 3 轮实验）与 \texttt{S2} 进行端到端 A/B 测试：
+
+\begin{lstlisting}[language=bash]
+# 启用 split-K 内核启动服务（对照组移除 VLLM_SPLITK_GEMM=1）
+PYTHONPATH=/data/zlc/vllm_opt VLLM_SPLITK_GEMM=1 CUDA_VISIBLE_DEVICES=6 \
+vllm serve Qwen2.5-7B-Instruct \
+  --enable-prefix-caching --block-size 16 --max-num-seqs 8 --max-model-len 8192 \
+  --num-gpu-blocks-override 1024 --no-numa-bind --port 8085
+\end{lstlisting}
+
+端到端结果汇总见表~\ref{tab:splitk_e2e}，算子微基准带宽与端到端吞吐对比见图~\ref{fig:splitk_micro} 与图~\ref{fig:splitk_e2e}：
+
+\begin{figure}[htbp]
+  \centering
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        ybar,
+        width=\textwidth,
+        height=4.8cm,
+        bar width=9pt,
+        ylabel={有效带宽（GB/s）},
+        symbolic x coords={down,gate\_up,o\_proj,qkv},
+        xtick=data,
+        ymin=0, ymax=980,
+        enlarge x limits=0.22,
+        legend style={at={(0.5,1.05)},anchor=south,legend columns=2,draw=none,font=\footnotesize},
+        grid=major,
+        grid style={dashed,gray!25},
+        tick label style={font=\footnotesize},
+        label style={font=\footnotesize},
+        nodes near coords,
+        nodes near coords style={font=\tiny}
+      ]
+        \addplot+[fill=cslate!65,draw=none] coordinates {(down,719) (gate\_up,738) (o\_proj,615) (qkv,720)};
+        \addplot+[fill=cgreen!80,draw=none] coordinates {(down,842) (gate\_up,855) (o\_proj,467) (qkv,589)};
+        \legend{cuBLASLt,split-K}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{微基准带宽对比（$M=8$）}
+    \label{fig:splitk_micro}
+  \end{minipage}
+  \hfill
+  \begin{minipage}[t]{0.47\textwidth}
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        ybar,
+        width=\textwidth,
+        height=4.8cm,
+        bar width=14pt,
+        ylabel={输出吞吐（tok/s）},
+        symbolic x coords={S3(40会话),S2(长输出)},
+        xtick=data,
+        ymin=0, ymax=500,
+        enlarge x limits=0.45,
+        legend style={at={(0.5,1.05)},anchor=south,legend columns=2,draw=none,font=\footnotesize},
+        grid=major,
+        grid style={dashed,gray!25},
+        tick label style={font=\footnotesize},
+        label style={font=\footnotesize},
+        nodes near coords,
+        nodes near coords style={font=\footnotesize}
+      ]
+        \addplot+[fill=cslate!65,draw=none] coordinates {(S3(40会话),215.5) (S2(长输出),393.1)};
+        \addplot+[fill=cblue!80,draw=none] coordinates {(S3(40会话),228.3) (S2(长输出),436.4)};
+        \legend{基线,split-K}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{split-K 端到端吞吐对比}
+    \label{fig:splitk_e2e}
+  \end{minipage}
+\end{figure}
+
+\begin{table}[htbp]
+  \centering
+  \caption{split-K 内核端到端 A/B 测试结果}
+  \label{tab:splitk_e2e}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{llrrrr}
+    \toprule
+    负载场景 & 模式 & 输出吞吐 & TTFT p50 & ITL p50 & 前缀命中率 \\
+    \midrule
+    \texttt{S3} 40 会话（3 轮均值） & 基线 & 215.5\,tok/s & 174\,ms & 28.31\,ms & 77.36\% \\
+    \texttt{S3} 40 会话（3 轮均值） & \textbf{split-K} & \textbf{228.3\,tok/s（+6.0\%）} & \textbf{171\,ms} & \textbf{27.07\,ms（$-4.4\%$）} & 77.38\% \\
+    \texttt{S2} 长输出（64 会话） & 基线 & 393.1\,tok/s & 173\,ms & 20.1\,ms & — \\
+    \texttt{S2} 长输出（64 会话） & \textbf{split-K} & \textbf{436.4\,tok/s（+11.0\%）} & \textbf{124\,ms} & \textbf{18.1\,ms} & — \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+数值一致性校验（20 条 \texttt{S3} 首轮 prompt 贪心解码 64\,token）显示：首 token 一致率 20/20，前 16\,token 一致率 85\%，64\,token 完全一致率 55\%，GEMM 最大相对误差为 0.18\%（\texttt{down\_proj}）与 0.70\%（\texttt{gate\_up}）。长生成中的分歧源自浮点累加顺序变化引起的低边际 token 舍入翻转，因此该内核默认关闭，仅在非逐位复现场景下按需开启。

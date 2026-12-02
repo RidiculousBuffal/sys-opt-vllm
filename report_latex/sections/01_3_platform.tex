@@ -1,0 +1,40 @@
+\subsection{实验平台与容量档位}
+
+所有实验均在同一台双路服务器完成，硬件与软件环境见表~\ref{tab:platform}：
+
+\begin{table}[htbp]
+  \centering
+  \caption{硬件与软件实验平台配置}
+  \label{tab:platform}
+  \begin{tabularx}{\textwidth}{l X}
+    \toprule
+    类别 & 配置详情 \\
+    \midrule
+    CPU & 2 $\times$ Intel Xeon Gold 6326，共 64 个逻辑核，2 个 NUMA 节点 \\
+    GPU & NVIDIA RTX 3090 24\,GiB（固定使用 GPU6 与 GPU7，均挂载于 NUMA node1） \\
+    推理引擎与框架 & vLLM \texttt{0.34.1.dev0+g62d4bc3c7}，PyTorch \texttt{2.11.0+cu128}，CUDA 12.8 \\
+    模型 & 主实验：Qwen2.5-7B-Instruct（bf16）；并行实验：Qwen3-14B（bf16） \\
+    观测与开发工具 & Nsight Systems 2024.6.2、Nsight Compute、perf stat、Prometheus、Triton 3.6.0 \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+服务端固定参数为：\texttt{--block-size 16}、\texttt{--max-model-len 8192}、\texttt{--max-num-batched-\allowbreak tokens 8192}、\texttt{--enable-prefix-\allowbreak caching}、\texttt{--enable-prompt-tokens-\allowbreak details}、\texttt{--enable-per-request-\allowbreak metrics}，并默认关闭 NUMA 绑定（\texttt{--no-numa-bind}）。为便于后文统一引用，将显存与主机内存容量组合定义如表~\ref{tab:capacity}：
+
+\begin{table}[htbp]
+  \centering
+  \caption{KV Cache 容量档位定义}
+  \label{tab:capacity}
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{lrrrll}
+    \toprule
+    容量记号 & GPU 块数 & GPU KV 显存 & CPU 扩展内存 & 总可用块数 & 主要用途 \\
+    \midrule
+    \texttt{C768+1G} & 768 & 0.656\,GiB & 1\,GiB & 约 1,938 & 双实例紧容量路由对照 \\
+    \texttt{C1024} & 1,024 & 0.875\,GiB & 0\,GiB & 1,024 & 紧容量单卡基准 \\
+    \texttt{C2048} & 2,048 & 1.750\,GiB & 0\,GiB & 2,048 & 默认单卡基线 \\
+    \texttt{C1024+4G} & 1,024 & 0.875\,GiB & 4\,GiB & 5,705 & 内存扩展与系统层对照 \\
+    \bottomrule
+  \end{tabular}
+\end{table}

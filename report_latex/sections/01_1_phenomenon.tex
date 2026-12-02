@@ -1,0 +1,29 @@
+\subsection{性能现象与常见测量陷阱}
+
+在多轮对话与长上下文推理场景中，仅调整 vLLM 的 KV Cache 参数，端到端指标就会出现明显波动。表~\ref{tab:phenomenon} 展示了同一模型、同一多轮负载下的两组常见配置对比：
+
+\begin{table}[htbp]
+  \centering
+  \caption{同负载不同 KV 配置下的端到端指标对比}
+  \label{tab:phenomenon}
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{lrrrr}
+    \toprule
+    配置 & 前缀命中率 & TTFT p50 & TTFT p95 & 输出吞吐 \\
+    \midrule
+    2,048 个 GPU 块，无扩展，并发 16 & 80.68\% & 193.1\,ms & 433.4\,ms & 375.5\,tok/s \\
+    1,024 个 GPU 块 + 4\,GiB 内存扩展，并发 8 & 84.93\% & 165.1\,ms & 317.4\,ms & 270.8\,tok/s \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+如果只看端到端跑分，很容易得出“开启 CPU 内存扩展就能大幅降低延迟”或“内存扩展会导致吞吐暴跌”的片面结论。但事实上，这组对比同时混杂了三个自变量：GPU 显存块数、并发请求数，以及运行所用的物理显卡——实测显示，本机用于实验的 GPU6 与 GPU7 之间存在 18\%\textasciitilde 26\% 的体质差异，若不做控制变量，卡间硬件差异会被直接误记为算法优化收益。
+
+为消除上述干扰，本文确立四项实验控制原则：
+\begin{enumerate}
+  \item \textbf{每显存块token大小固定}：所有实验显式固定 \texttt{--block-size 16}，即每显存块16token，并在每次服务启动后校验 \texttt{/metrics} 中的 \texttt{block\_size="16"} 标签。
+  \item \textbf{同卡配对与交换重跑}：凡涉及跨卡对比的实验，必须进行第二轮交换显卡重跑，避免将 GPU6 与 GPU7 的体质差异混入结论。
+  \item \textbf{独立重启清空状态}：每组实验运行前均重启推理服务，确保 prefix cache 从空状态开始，消除前后实验的缓存串扰。
+  \item \textbf{客户端与噪声隔离}：在系统层干扰实验中，使用 \texttt{cpuset} 将服务端、客户端与噪声进程隔离到互不相交的 CPU 物理核上，确保请求发压节奏不受干扰。
+\end{enumerate}

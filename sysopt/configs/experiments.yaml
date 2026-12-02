@@ -1,0 +1,89 @@
+# 声明式实验矩阵（Step 0 后补全）
+# 每个 run = 一个 server 配置 + 一个 client 配置 + 一个 collector 列表
+
+anchors:
+  - id: A1
+    desc: "M2 C2048 no offload LRU W16 (old R03a)"
+    gpu: 6
+    port: 8000
+    server:
+      blocks: 2048
+      block_size: 16
+      cpu_gib: 0
+      evict: lru
+      threshold: 1
+      policy: lru
+      hash: sha256
+      numa: false
+      max_seqs: 16
+    client:
+      workload: workloads/wl_lmsys_m2.jsonl
+      concurrency: 16
+      warmup: 16
+      max_tokens: 128
+    old_result: ../data/run_m2_gpu6_c2048_lru_ctrl.jsonl
+    old_metrics:
+      hit_rate: 0.8081
+      ttft_p50_ms: 194.6
+      ttft_p95_ms: 429.7
+
+  - id: A2
+    desc: "M2 C1024+4G t2 ARC W8 (old R14)"
+    gpu: 7
+    port: 8001
+    server:
+      blocks: 1024
+      block_size: 16
+      cpu_gib: 4
+      evict: arc
+      threshold: 2
+      policy: lru
+      hash: sha256
+      numa: false
+      max_seqs: 8
+    client:
+      workload: workloads/wl_lmsys_m2.jsonl
+      concurrency: 8
+      warmup: 8
+      max_tokens: 128
+    old_result: ../data/run_m2_gpu7_c1024_w8_off4g_t2_arc.jsonl
+    old_metrics:
+      hit_rate: 0.8492
+      ttft_p50_ms: 160.3
+      ttft_p95_ms: 315.0
+
+  - id: A3
+    desc: "M2 C1024+4G t2 ARC W8, NUMA bound vs unbound (old R18)"
+    gpu: 6
+    port: 8000
+    server:
+      blocks: 1024
+      block_size: 16
+      cpu_gib: 4
+      evict: arc
+      threshold: 2
+      policy: lru
+      hash: sha256
+      numa: true
+      max_seqs: 8
+    client:
+      workload: workloads/wl_lmsys_m2.jsonl
+      concurrency: 8
+      warmup: 8
+      max_tokens: 128
+    old_result: ../data/run_numa_bound.jsonl
+    old_metrics:
+      ttft_p50_ms: 163.0
+      ttft_p95_ms: 308.1
+
+scenarios:
+  - id: S1
+    desc: "prefill-heavy"
+  - id: S2
+    desc: "decode-heavy"
+  - id: S3
+    desc: "cache-thrashing (M2)"
+  - id: S4
+    desc: "drift (M3)"
+  - id: S5
+    desc: "OS-noise"

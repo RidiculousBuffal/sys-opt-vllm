@@ -1,0 +1,25 @@
+\subsection{归一化指标总表}
+
+上述解析结果统一写入标准化的 \texttt{profile\_bundle.json}，每个字段均以 \texttt{<命名空间>.<字段名>} 作为唯一证据编号，供规则层与大语言模型直接引用（表~\ref{tab:bundle_metrics}）：
+
+\begin{table}[H]
+  \centering
+  \caption{归一化证据包 \texttt{profile\_bundle.json} 核心提取指标}
+  \label{tab:bundle_metrics}
+  \small
+  \begin{tabularx}{\textwidth}{l X X l}
+    \toprule
+    命名空间 & 核心提取字段（证据编号） & 物理含义 & 数据来源 \\
+    \midrule
+    \texttt{metrics} & \texttt{hit\_rate}、\texttt{zero\_hit\_ratio} & 前缀缓存命中率、零命中请求占比 & 客户端 JSONL \\
+    \texttt{metrics} & \texttt{ttft\_p50/p95/p99}、\texttt{itl\_p50}、\texttt{throughput} & 首字延迟分位数、吐字间隔、输出吞吐 & 客户端 JSONL \\
+    \texttt{metrics} & \texttt{preemptions}、\texttt{offload\_usage} & 累计显存抢占次数、DRAM 扩展层峰值使用率 & Prometheus 1\,Hz \\
+    \texttt{workload} & \texttt{requests}、\texttt{prompt\_mean}、\texttt{prompt\_p90}、\texttt{completion\_mean} & 成功请求数、输入/输出长度特征 & 客户端 JSONL \\
+    \texttt{perf} & \texttt{task\_clock\_s}、\texttt{cpu\_util}、\texttt{ipc} & EngineCore CPU 占用时长、核利用率、IPC & \texttt{perf stat} \\
+    \texttt{perf} & \texttt{cache\_misses}、\texttt{dtlb\_misses}、\texttt{page\_faults}、\texttt{context\_switches}、\texttt{cpu\_migrations} & 缓存与 TLB 缺失、缺页、上下文切换与核间迁移 & \texttt{perf stat} \\
+    \texttt{numa} & \texttt{node0\_mb}、\texttt{node1\_mb}、\texttt{remote\_pct} & 各 NUMA 节点内存分布与远端访问占比 & \texttt{numastat} \\
+    \texttt{nsys} & \texttt{window\_s}、\texttt{kernel\_count}、\texttt{gpu\_busy\_ratio}、\texttt{memcpy\_ratio} & GPU 活动跨度、kernel 数、运行时利用率、拷贝占比 & \texttt{nsys} SQLite+CSV \\
+    \texttt{nsys} & \texttt{kernel\_mix}、\texttt{top\_kernels} & 四类算子时间构成与 Top-5 最耗时算子明细 & \texttt{nsys} CSV \\
+    \bottomrule
+  \end{tabularx}
+\end{table}

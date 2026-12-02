@@ -1,0 +1,9 @@
+\subsection{批处理形状与长输入隔离}
+
+由第 2 章 \texttt{S1} 与 \texttt{S2} 的对比可见，Prefill 与 Decode 的性能差异主要体现在批处理形状与调度干扰上：
+\begin{itemize}
+  \item 在 \texttt{S1} 长输入场景（平均输入 3,027\,token、输出 32\,token）中，前缀命中率仅为 0.53\%，Prefill 吞吐达到约 4,046\,token/s，TTFT p50/p95 为 4,304.7 / 4,984.6\,ms。由于服务端配置 \texttt{max\_num\_batched\_tokens=8192}，8 路长输入被切分为多个 chunk 并与 Decode 步同批执行，导致 Decode 吐字间隔 ITL 由常规的 26\,ms 恶化至 60.9\,ms。
+  \item 在 \texttt{S2} 长输出场景（平均输入 77\,token、输出 512\,token）中，ITL p50 为 20.1\,ms，输出吞吐达 393.0\,tok/s。但 8 路并发下 Decode 阶段累计执行 128,828 次 \texttt{256$\times$64} GEMM（平均 360\,\textmu s）与 128,772 次 \texttt{64$\times$64} GEMM（平均 178\,\textmu s），平均每生成 1 个 token 需触发约 31 次 kernel 启动。
+\end{itemize}
+
+因此，在长短请求混合的在线业务中，应通过限制单步 \texttt{max\_num\_batched\_tokens} 或将超长输入请求隔离至独立实例，避免大块 Prefill 持续挤占 Decode 的交互延迟。

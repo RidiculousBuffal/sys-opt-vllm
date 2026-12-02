@@ -1,0 +1,29 @@
+\subsection{诊断准确率评估}
+
+在 10 个有效诊断样例上，规则层与 DeepSeek 解释层的对比结果见表~\ref{tab:diagnose_eval}：
+
+\begin{table}[H]
+  \centering
+  \caption{10 个有效诊断样例上的规则层与 LLM 准确率对比}
+  \label{tab:diagnose_eval}
+  \footnotesize
+  \setlength{\tabcolsep}{3.5pt}
+  \begin{tabularx}{\textwidth}{l X l l c c}
+    \toprule
+    诊断样例 & 真实瓶颈标签 & 规则层 Top-1 & LLM Top-1 & 规则 & LLM \\
+    \midrule
+    \texttt{S1\_prefill} & \texttt{gpu-compute}, \texttt{prefill-compute} & \texttt{gpu-compute} (0.95) & \texttt{prefill-compute} (0.90) & $\checkmark$ & $\checkmark$ \\
+    \texttt{S2\_A1} & \texttt{decode-memory-bw}, \texttt{gpu-compute} & \texttt{kv-capacity} (0.94) & \texttt{kv-capacity} (0.94) & $\times$ & $\times$ \\
+    \texttt{S2\_decode} & \texttt{decode-memory-bw}, \texttt{gpu-compute} & \texttt{gpu-compute} (0.95) & \texttt{gpu-compute} (0.95) & $\checkmark$ & $\checkmark$ \\
+    \texttt{S3\_A2} & \texttt{gpu-compute}, \texttt{kv-capacity} & \texttt{gpu-compute} (0.95) & \texttt{gpu-compute} (0.93) & $\checkmark$ & $\checkmark$ \\
+    \texttt{S3\_E1\_local} & \texttt{gpu-compute}, \texttt{kv-capacity} & \texttt{gpu-compute} (0.95) & \texttt{prefill-compute} (0.82) & $\checkmark$ & $\times$ \\
+    \texttt{S3\_E1\_remote} & \texttt{gpu-compute}, \texttt{kv-capacity} & \texttt{gpu-compute} (0.95) & \texttt{gpu-compute} (0.95) & $\checkmark$ & $\checkmark$ \\
+    \texttt{S3\_NSYS1} & \texttt{gpu-compute}, \texttt{kv-capacity} & \texttt{gpu-compute} (0.95) & \texttt{kv-capacity} (0.72) & $\checkmark$ & $\checkmark$ \\
+    \texttt{S4\_drift} & \texttt{gpu-compute}, \texttt{kv-capacity} & \texttt{kv-capacity} (1.00) & \texttt{kv-capacity} (0.92) & $\checkmark$ & $\checkmark$ \\
+    \texttt{S5\_E2\_clean} & \texttt{gpu-compute} & \texttt{gpu-compute} (0.95) & \texttt{gpu-compute} (0.95) & $\checkmark$ & $\checkmark$ \\
+    \texttt{S5\_E2\_contended} & \texttt{gpu-compute} & \texttt{gpu-compute} (0.95) & \texttt{gpu-compute} (0.93) & $\checkmark$ & $\checkmark$ \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+评估表明：规则层在 10 个样例上取得了 9/10（90\%） 的 top-1 准确率，LLM 层取得了 8/10（80\%） 的 top-1 准确率。补充底层 \texttt{nsys} kernel 构成证据后，模型能够准确引用“GEMM 占比 94.27\%”等硬件指标，有效避免仅凭端到端低命中率就过度归因到缓存策略的误判。同时，样例 \texttt{S2\_A1} 的失误也反映出当缺乏精细显存带宽计数时，部分配置容易与容量瓶颈混淆，仍需在规则特征中进一步细化。

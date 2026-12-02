@@ -1,0 +1,53 @@
+\subsection{容量触顶与抢占行为}
+
+为解释 \texttt{S4} 热点漂移场景下的排队尾延迟，本文结合 Prometheus 1\,Hz 监控与 \texttt{nsys} 窗口对 \texttt{S4} 进行联合追踪（\texttt{C1024+4G}，并发 8）。整体表现如下：前缀命中率降至 72.24\%，各 epoch 命中率在 67.7\%\textasciitilde 77.3\% 之间波动，输出吞吐由最高 210.7\,tok/s 跌至最低 138.2\,tok/s，整体均值 212.3\,tok/s；TTFT p50/p95/p99 分别为 288.8\,ms、2,260.0\,ms 和 3,470.1\,ms。
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      width=0.82\textwidth,
+      height=5.0cm,
+      xlabel={时间窗口（epoch）},
+      ylabel={前缀命中率（\%）},
+      xtick={0,1,2,3,4,5,6,7},
+      ymin=62, ymax=82,
+      axis y line*=left,
+      grid=major,
+      grid style={dashed,gray!25},
+      tick label style={font=\small},
+      label style={font=\small},
+      legend style={at={(0.03,0.97)},anchor=north west,draw=none,font=\small}
+    ]
+      \addplot[color=cblue,mark=*,thick] coordinates {
+        (0,77.27) (1,75.20) (2,75.67) (3,67.69) (4,68.61) (5,71.14) (6,69.43) (7,75.62)
+      };
+      \label{p:hit}
+    \end{axis}
+    \begin{axis}[
+      width=0.82\textwidth,
+      height=5.0cm,
+      xtick={0,1,2,3,4,5,6,7},
+      xticklabels={},
+      ylabel={输出吞吐（tok/s）},
+      ymin=120, ymax=230,
+      axis y line*=right,
+      axis x line=none,
+      tick label style={font=\small},
+      label style={font=\small},
+      legend style={at={(0.97,0.97)},anchor=north east,draw=none,font=\small}
+    ]
+      \addplot[color=cred,mark=square*,dashed,thick] coordinates {
+        (0,210.7) (1,171.1) (2,169.6) (3,138.2) (4,157.7) (5,160.6) (6,149.2) (7,181.5)
+      };
+      \addlegendentry{吞吐}
+      \addlegendimage{/pgfplots/refstyle=p:hit}\addlegendentry{命中率}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{S4 漂移负载各轮次命中率与吞吐}
+  \label{fig:s4_epoch}
+\end{figure}
+
+从资源水位来看，在 616.7\,s 的 GPU 活动跨度内，大于 1\,ms 的计算空洞合计仅 2.67\,s（占 0.43\%）且集中于预热和收尾阶段，GPU 利用率始终维持在 99.1\%。与此同时，GPU 侧 \texttt{kv\_cache\_usage} 触及 100\% 上限，累计触发 27 次抢占（preemption），而 4\,GiB CPU 扩展层的峰值使用率仅为 9.5\%。
+
+这组数据说明：热点切换造成的性能退化并非由于 GPU 算力空等，而是因为显存容量触顶触发了频繁抢占与 Prefill 重算，而主机内存二级缓存仍有超过 90\% 的闲置余量未被有效利用。因此，容量扩充、准入阈值与抢占排队控制是解决漂移尾延迟的核心抓手。

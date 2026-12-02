@@ -1,0 +1,76 @@
+\subsection{双卡多实例前缀亲和路由}
+
+当单卡缓存预算紧张时，横向扩展为双实例并行是一种常见部署方式。但若采用传统的按会话轮询路由（\texttt{session\_rr}），拥有相同共享前缀的不同会话会被分散到两个实例，导致每张卡都要重复缓存同一批前缀并相互挤占空间。本节在 GPU6 与 GPU7 上各启动一个独立单卡实例，对比 \texttt{session\_rr} 与按 \texttt{shared\_prefix\_id} 取模的亲和路由（\texttt{prefix}），并测试紧容量（\texttt{C768+1G}）与松容量（\texttt{C1024+4G}）两档预算，每组均交换 GPU 角色重跑一轮以消除卡间差异。
+
+\begin{lstlisting}[language=bash]
+# 实例 A（GPU6 :8000）与实例 B（GPU7 :8001）以紧容量 C768+1G 为例
+CUDA_VISIBLE_DEVICES=6 vllm serve Qwen2.5-7B-Instruct \
+  --enable-prefix-caching --block-size 16 --max-num-seqs 8 --max-model-len 8192 \
+  --num-gpu-blocks-override 768 --kv-offloading-size 1 --kv-offloading-backend native \
+  --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"eviction_policy":"arc","store_threshold":2}}' \
+  --no-numa-bind --port 8000
+
+CUDA_VISIBLE_DEVICES=7 vllm serve Qwen2.5-7B-Instruct \
+  --enable-prefix-caching --block-size 16 --max-num-seqs 8 --max-model-len 8192 \
+  --num-gpu-blocks-override 768 --kv-offloading-size 1 --kv-offloading-backend native \
+  --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"eviction_policy":"arc","store_threshold":2}}' \
+  --no-numa-bind --port 8001
+
+# 客户端按 prefix 路由并发回放 S3（对照组将 --route prefix 改为 --route session_rr）
+python tools/serve_client.py \
+  --workload workloads/wl_lmsys_m2.jsonl \
+  --base-urls http://127.0.0.1:8000/v1,http://127.0.0.1:8001/v1 --route prefix \
+  --concurrency 16 --warmup-sessions 16 --max-tokens-cap 128 --out results/raw/R_tight_prefix.jsonl
+\end{lstlisting}
+
+双轮交叉汇总结果见表~\ref{tab:routing} 与图~\ref{fig:routing}：
+
+\begin{table}[htbp]
+  \centering
+  \caption{双实例前缀亲和路由与会话轮询对比}
+  \label{tab:routing}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{llrrrrrr}
+    \toprule
+    容量档位 & 路由策略 & 前缀命中率 & 零命中请求 & TTFT p50 & TTFT p95 & 输出吞吐 & 单实例前缀占比 \\
+    \midrule
+    \texttt{C768+1G} & \texttt{session\_rr} & 80.22\% & 162.0 & 149.8\,ms & 370.5\,ms & 278.4\,tok/s & 42.9\% \\
+    \texttt{C768+1G} & \texttt{prefix} & \textbf{82.99\%} & \textbf{101.5} & \textbf{140.9\,ms} & \textbf{358.4\,ms} & 278.2\,tok/s & \textbf{100\%} \\
+    \texttt{C1024+4G} & \texttt{session\_rr} & 83.69\% & 92.0 & 156.7\,ms & 340.4\,ms & 279.8\,tok/s & 42.9\% \\
+    \texttt{C1024+4G} & \texttt{prefix} & \textbf{85.54\%} & \textbf{53.0} & \textbf{137.3\,ms} & \textbf{301.0\,ms} & \textbf{291.8\,tok/s} & \textbf{100\%} \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      ybar,
+      width=0.78\textwidth,
+      height=4.8cm,
+      bar width=14pt,
+      ylabel={TTFT p95（ms）},
+      symbolic x coords={C768+1G,C1024+4G},
+      xtick=data,
+      ymin=250, ymax=400,
+      enlarge x limits=0.45,
+      legend style={at={(0.5,1.05)},anchor=south,legend columns=2,draw=none,font=\small},
+      grid=major,
+      grid style={dashed,gray!25},
+      tick label style={font=\small},
+      label style={font=\small},
+      nodes near coords,
+      nodes near coords style={font=\footnotesize}
+    ]
+      \addplot+[fill=cslate!65,draw=none] coordinates {(C768+1G,370.5) (C1024+4G,340.4)};
+      \addplot+[fill=cgreen!80,draw=none] coordinates {(C768+1G,358.4) (C1024+4G,301.0)};
+      \legend{session\_rr,prefix 亲和}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{双实例路由策略 p95 延迟对比}
+  \label{fig:routing}
+\end{figure}
+
+实验表明：\texttt{prefix} 路由将单实例前缀聚集度从 42.9\% 提升至 100\%，在紧容量下使命中率提升 2.77 个百分点、零命中请求下降 37\%，在松容量下使 TTFT p95 降低 39.4\,ms、吞吐提升 12.0\,tok/s。同时实验也暴露出简单取模路由的风险：在 Zipf 热度分布下，实例 0 承担了 61\% 的请求（901 次对 575 次），导致个别紧容量轮次中 \texttt{prefix} 的 p95 反超轮询组（382.9\,ms 对 377.8\,ms）。因此，生产部署应采用带虚拟节点的一致性哈希或有界负载哈希，避免局部过载抵消缓存亲和收益。

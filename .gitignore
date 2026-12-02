@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# Secrets & local env
+.env
+sysopt/.env
+
+# Experiment raw outputs (large binaries/logs)
+sysopt/results/
+
+# LaTeX build intermediates (keep final PDF)
+report_latex/build/*.aux
+report_latex/build/*.log
+report_latex/build/*.xdv
+report_latex/build/*.fls
+report_latex/build/*.fdb_latexmk
+report_latex/build/*.toc
+report_latex/build/*.out
+report_latex/main.toc
+
+# OS / IDE
+.DS_Store
+.vscode/
+.idea/

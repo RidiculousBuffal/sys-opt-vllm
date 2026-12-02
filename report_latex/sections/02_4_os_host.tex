@@ -1,0 +1,118 @@
+\subsection{主机与操作系统侧排查}
+
+为验证主机内存节点绑定与 CPU 调度竞争是否构成推理瓶颈，本文在 \texttt{S5} 干扰场景下设计了两组受控对照实验，均运行于 \texttt{C1024+4G}、并发 8 的配置，并额外通过 \texttt{perf stat -p <EngineCore\_PID>} 采集引擎核心进程的硬件计数。
+
+实验一：NUMA 本地与远端内存绑定。推理服务固定运行在位于 NUMA node1 的 GPU6 上，通过 \texttt{numactl} 分别将主机内存绑定至本地 \texttt{node1} 与远端 \texttt{node0}：
+
+\begin{lstlisting}[language=bash]
+# 本地内存绑定（remote 组仅将 --membind=1 改为 --membind=0）
+CUDA_VISIBLE_DEVICES=6 EVICT_LAB_POLICY=lru PYTHONHASHSEED=0 \
+numactl --cpunodebind=1 --membind=1 vllm serve Qwen2.5-7B-Instruct \
+  --enable-prefix-caching --block-size 16 --max-num-seqs 8 --max-model-len 8192 \
+  --num-gpu-blocks-override 1024 --kv-offloading-size 4 --kv-offloading-backend native \
+  --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"eviction_policy":"arc","store_threshold":2}}' \
+  --no-numa-bind --port 8085
+\end{lstlisting}
+
+实测结果见表~\ref{tab:numa_e1}：
+
+\begin{table}[htbp]
+  \centering
+  \caption{NUMA 本地与远端内存绑定对比}
+  \label{tab:numa_e1}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{llrrrrrr}
+    \toprule
+    内存绑定 & 内存节点 & 命中率 & TTFT p50 & TTFT p95 & 吞吐 & \texttt{cache-misses} & \texttt{dTLB} 缺失 \\
+    \midrule
+    本地内存 & node1 & 84.87\% & 167.3\,ms & 317.5\,ms & 261.0\,tok/s & 168.5M & 215.4M \\
+    远端跨节点 & node0 & 84.87\% & 164.4\,ms & 312.2\,ms & 259.8\,tok/s & 235.7M & 247.9M \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+跨节点访问虽然使 CPU 侧的 \texttt{cache-misses} 增加 40\%、\texttt{dTLB} 缺失增加 15\%，但端到端的 TTFT 与吞吐完全处于正常波动范围内，无任何可测量的性能损失。
+
+实验二：CPU 抢核噪声与 \texttt{cpuset} 隔离。将 NUMA node1 的 16 个物理核划分为三组互不相交的 \texttt{cpuset}，服务端固定运行于 \texttt{taskset -c 16-19,48-51}，客户端通过 \texttt{taskset -c 20-23,52-55} 绑核（\texttt{isolated\_unpinned} 组取消客户端绑核），噪声进程在 \texttt{contended} 组中与服务端共享 \texttt{16-19,48-51}、在隔离组中运行于 \texttt{24-31,56-63}。四组隔离配置实测结果见表~\ref{tab:cpuset_e2b}：
+
+\begin{table}[htbp]
+  \centering
+  \caption{CPU 抢核噪声与 \texttt{cpuset} 隔离对比}
+  \label{tab:cpuset_e2b}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lllrrrrrr}
+    \toprule
+    配置名称 & 噪声位置 & 客户端绑核 & 命中率 & TTFT p50 & TTFT p95 & 吞吐 & CPU 时间 & 核间迁移 \\
+    \midrule
+    \texttt{clean} & 无噪声 & 是 & 84.93\% & 165.1\,ms & 324.7\,ms & 271.9\,tok/s & 147.5\,s & 9,850 \\
+    \texttt{contended} & 抢占服务核 & 是 & 84.91\% & 154.7\,ms & 306.3\,ms & 273.3\,tok/s & 52.2\,s & 1,140 \\
+    \texttt{isolated\_unpinned} & 隔离核 & 否 & 84.87\% & 159.5\,ms & 309.5\,ms & 271.7\,tok/s & 142.6\,s & 10,259 \\
+    \texttt{isolated\_pinned} & 隔离核 & 是 & 84.92\% & 161.9\,ms & 313.1\,ms & 271.7\,tok/s & 140.1\,s & 8,202 \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+结果显示，四组配置的命中率均稳定在 84.87\%\textasciitilde 84.93\%，吞吐维持在 271.7\textasciitilde 273.3\,tok/s，TTFT 差异属于运行间正常波动。在 \texttt{contended} 组中，同核噪声压制了推理引擎的忙轮询，使 EngineCore 的 CPU 占用时间下降 65\%、核间迁移减少 88\%，但并未传导至端到端时延或吞吐。
+
+\begin{figure}[htbp]
+  \centering
+  \begin{minipage}[t]{0.47\textwidth}
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        ybar,
+        width=\textwidth,
+        height=4.5cm,
+        bar width=14pt,
+        symbolic x coords={本地 node1,远端 node0},
+        xtick=data,
+        ymin=0, ymax=360,
+        enlarge x limits=0.45,
+        legend style={at={(0.5,1.05)},anchor=south,legend columns=2,draw=none,font=\footnotesize},
+        grid=major,
+        grid style={dashed,gray!25},
+        tick label style={font=\footnotesize},
+        nodes near coords,
+        nodes near coords style={font=\scriptsize}
+      ]
+        \addplot+[fill=cblue!80,draw=none] coordinates {(本地 node1,168.5) (远端 node0,235.7)};
+        \addplot+[fill=cslate!70,draw=none] coordinates {(本地 node1,317.5) (远端 node0,312.2)};
+        \legend{cache-miss(M),TTFT p95(ms)}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{NUMA 内存绑定对比}
+    \label{fig:numa_e1}
+  \end{minipage}
+  \hfill
+  \begin{minipage}[t]{0.49\textwidth}
+    \centering
+    \begin{tikzpicture}
+      \begin{axis}[
+        ybar,
+        width=\textwidth,
+        height=4.5cm,
+        bar width=9pt,
+        symbolic x coords={clean,contended,iso-unpin,iso-pin},
+        xtick=data,
+        ymin=0, ymax=370,
+        enlarge x limits=0.2,
+        legend style={at={(0.5,1.05)},anchor=south,legend columns=2,draw=none,font=\footnotesize},
+        grid=major,
+        grid style={dashed,gray!25},
+        tick label style={font=\scriptsize},
+        nodes near coords,
+        nodes near coords style={font=\tiny}
+      ]
+        \addplot+[fill=camber!85,draw=none] coordinates {(clean,147.5) (contended,52.2) (iso-unpin,142.6) (iso-pin,140.1)};
+        \addplot+[fill=cslate!70,draw=none] coordinates {(clean,324.7) (contended,306.3) (iso-unpin,309.5) (iso-pin,313.1)};
+        \legend{CPU 时间(s),TTFT p95(ms)}
+      \end{axis}
+    \end{tikzpicture}
+    \caption{CPU 抢核与隔离对比}
+    \label{fig:cpuset_e2b}
+  \end{minipage}
+\end{figure}
+
+结合前文 \texttt{memcpy} 仅占 kernel 时间 0.046\% 的观测证据，可以明确排除主机侧嫌疑：在当前运行时 GPU 利用率达 99\% 的条件下，主机 NUMA 内存绑定与 CPU 调度噪声均被 GPU 计算完全掩盖，不构成优化空间。

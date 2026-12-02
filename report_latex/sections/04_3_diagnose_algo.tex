@@ -1,0 +1,57 @@
+\subsection{规则排序与大语言模型归因算法}
+
+在获得 \texttt{profile\_bundle.json} 后，\texttt{harness/diagnose.py} 采用“规则层负责可复现排序 + LLM 负责证据归因与动作提案”的混合架构。系统预定义了 10 类瓶颈标签（\texttt{gpu-compute}、\texttt{kv-capacity/\allowbreak eviction}、\texttt{prefill-compute}、\texttt{decode-\allowbreak memory-\allowbreak bandwidth}、\texttt{offload-pcie}、\texttt{cpu-scheduling}、\texttt{numa-remote}、\texttt{kernel-launch-gap}、\texttt{routing/\allowbreak imbalance}、\texttt{cgroup-throttle}），其核心打分与调用逻辑见算法~\ref{alg:diagnose}：
+
+\begin{algorithm}[H]
+  \caption{混合瓶颈诊断流程（\texttt{rule\_diagnose} + \texttt{llm\_diagnose}）}
+  \label{alg:diagnose}
+  \footnotesize
+  \setstretch{1.08}
+  \raggedright
+  \begin{algorithmic}[1]
+    \Require 归一化证据包 $B$（含 \texttt{metrics}、\texttt{workload}、\texttt{perf}、\texttt{numa}、\texttt{nsys}）
+    \Ensure 诊断结果 $R = (\text{top\_bottlenecks},\ \text{recommended\_actions},\ \text{uncertainties})$
+    \If{$B.\text{validity}.\text{status} = \text{invalid}$}
+      \State \Return $\varnothing$ \Comment{拦截未通过复现性校验的异常运行}
+    \EndIf
+    \State $\text{score} \gets \mathbf{0}$；从 $B$ 解包统计量（第一阶段：规则层量化打分）
+    \State $\text{score}[\text{gpu-compute}] \gets (\text{gpu\_busy\_ratio} > 0.90)\ ?\ 0.95 : 0.30$
+    \State $\text{miss\_tokens} \gets \text{prompt\_mean} \times \text{requests} \times (1 - \text{hit\_rate})$
+    \If{$\text{hit\_rate} < 0.90$ \textbf{and} $\text{miss\_tokens} \ge 50{,}000$} \Comment{实质性重算量校验}
+      \State $s \gets 0.75 + \min\bigl(0.20,\ (0.90 - \text{hit\_rate}) \times 1.5\bigr)$
+      \If{$\text{zero\_hit\_ratio} > 0.05$} $s \gets s + 0.05$ \EndIf
+      \If{$\text{offload\_usage} > 0.50$} $s \gets s + 0.05$ \EndIf
+      \State $\text{score}[\text{kv-capacity/eviction}] \gets \min(1.0,\ s)$
+    \Else
+      \State $\text{score}[\text{kv-capacity/eviction}] \gets \min(0.35,\ 0.20)$ \Comment{避免短输入场景误判}
+    \EndIf
+    \For{\textbf{each} $\ell \in \{\text{offload-pcie},\ \text{cpu-scheduling},\ \text{numa-remote},\ \text{prefill-compute},\ \text{decode-bw},\ \text{launch-gap}\}$}
+      \Switch{$\ell$}
+        \Case{\texttt{offload-pcie}}
+          $\text{score}[\ell] \gets (\text{memcpy\_ratio} > 0.05)\ ?\ 0.85 : ((\text{offload\_usage} > 0.80)\ ?\ 0.80 : 0.05)$
+        \EndCase
+        \Case{\texttt{cpu-scheduling}}
+          $\text{score}[\ell] \gets (\text{cpu\_util} > 0.50)\ ?\ 0.80 : ((\text{cpu\_util} < 0.40)\ ?\ 0.05 : 0.30)$
+        \EndCase
+        \Case{\texttt{numa-remote}}
+          $\text{score}[\ell] \gets (\text{remote\_pct} > 0.50 \land \text{page\_faults} > 10^4)\ ?\ 0.65 : 0.05$
+        \EndCase
+        \Case{\texttt{prefill-compute}}
+          $\text{score}[\ell] \gets (\text{prompt\_mean} > 1{,}200 \land \text{ttft\_p50} > 150)\ ?\ 0.70 : 0.20$
+        \EndCase
+        \Case{\texttt{decode-bw}}
+          $\text{score}[\ell] \gets (\text{completion\_mean} > 64 \land \text{itl\_p50} > 20)\ ?\ 0.60 : 0.20$
+        \EndCase
+        \Case{\texttt{launch-gap}}
+          $\text{score}[\ell] \gets (\text{gpu\_busy\_ratio} < 0.90)\ ?\ 0.70 : 0.05$
+        \EndCase
+      \EndSwitch
+    \EndFor
+    \State $\text{top3} \gets \Call{SortDesc}{\text{score}}[1..3]$ \Comment{取 Top-3 瓶颈并绑定对应 \texttt{evidence\_ids}}
+    \State $B_{\text{clean}} \gets B \setminus \{\text{ground\_truth},\ \text{scenario},\ \text{validity}\}$ \Comment{第二阶段：脱敏防泄漏}
+    \State $R \gets \Call{CallDeepSeekAPI}{B_{\text{clean}},\ \text{top3},\ \text{SCHEMA}}$ \Comment{强制引用 \texttt{evidence\_id} 并校验 JSON Schema}
+    \State \Return $R$
+  \end{algorithmic}
+\end{algorithm}
+
+其中，第 5\textasciitilde 13 行的实质性重算量校验（$\text{miss\_tokens} \ge 50{,}000$）是避免误诊的关键规则：例如在短输入场景中即使命中率偏低，由于单请求 prompt 很短，绝对重算量极小，不应被误判为 KV 容量瓶颈。

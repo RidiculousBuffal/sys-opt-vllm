@@ -1,0 +1,104 @@
+\subsection{请求生命周期分解}
+
+本节以 \texttt{C1024+4G}（开启 4\,GiB CPU 内存扩展、ARC 策略、\texttt{store\_threshold=2}）及无扩展对照组分别测试 \texttt{S1}\textasciitilde \texttt{S4}。以 \texttt{S3 C1024+4G} 为例，服务端与客户端的完整执行命令如下：
+
+\begin{lstlisting}[language=bash]
+# 服务端：绑定 CPU 核 16-19,48-51，启用逐请求生命周期指标采集
+CUDA_VISIBLE_DEVICES=6 EVICT_LAB_POLICY=lru PYTHONHASHSEED=0 \
+taskset -c 16-19,48-51 vllm serve Qwen2.5-7B-Instruct \
+  --tensor-parallel-size 1 --pipeline-parallel-size 1 \
+  --enable-prefix-caching --block-size 16 \
+  --max-num-seqs 8 --max-model-len 8192 --max-num-batched-tokens 8192 \
+  --num-gpu-blocks-override 1024 \
+  --kv-offloading-size 4 --kv-offloading-backend native \
+  --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"eviction_policy":"arc","store_threshold":2}}' \
+  --enable-prompt-tokens-details --enable-per-request-metrics \
+  --kv-cache-metrics --kv-cache-metrics-sample 0.05 \
+  --prefix-caching-hash-algo sha256 --no-numa-bind --disable-log-requests --port 8085
+
+# 客户端：绑定 CPU 核 20-23,52-55，并发 8 路，预热 8 个会话后开始记录
+taskset -c 20-23,52-55 python tools/serve_client.py \
+  --workload workloads/wl_lmsys_m2.jsonl \
+  --base-url http://127.0.0.1:8085/v1 \
+  --concurrency 8 --warmup-sessions 8 --max-tokens-cap 128 \
+  --out results/raw/L_S3_offload.jsonl
+\end{lstlisting}
+
+测试 \texttt{S3} 无扩展对照组时仅移除 \texttt{--kv-offloading-*} 与 \texttt{--kv-transfer-config} 参数；测试 \texttt{S1}、\texttt{S2}、\texttt{S4} 时，保持服务端 \texttt{C1024+4G} 配置不变，仅将客户端 \texttt{--workload} 与 \texttt{--max-tokens-cap} 分别替换为 \texttt{wl\_prefill\_s1.jsonl}（上限 32）、\texttt{wl\_decode\_s2.jsonl}（上限 512）和 \texttt{wl\_wildchat\_m3\_drift.jsonl}（上限 128）。
+
+对 \texttt{S1}\textasciitilde \texttt{S4} 四类负载的五组典型配置分别采集逐请求阶段时间，均值构成见表~\ref{tab:lifecycle_mean}，分位数表现见表~\ref{tab:lifecycle_pct}（单位均为毫秒）：
+
+\begin{table}[htbp]
+  \centering
+  \caption{请求生命周期各阶段耗时均值（ms）}
+  \label{tab:lifecycle_mean}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{lrrrrrrrr}
+    \toprule
+    负载与配置 & 请求数 & 端到端均值 & 入口残差 & 引擎排队 & Prefill & Decode & 返回残差 & Decode 占比 \\
+    \midrule
+    \texttt{S3 C1024+4G} & 1,476 & 1,770 & 50 & 12.0 & 108 & 1,601 & $-1$ & 90.4\% \\
+    \texttt{S3 C1024} 无扩展 & 1,476 & 1,928 & 53 & 0.0 & 132 & 1,744 & $-2$ & 90.5\% \\
+    \texttt{S1} 长输入 & 96 & 5,863 & 715 & 1,451.5 & 1,832 & 1,868 & $-3$ & 31.9\% \\
+    \texttt{S2} 长输出 & 64 & 10,388 & 46 & 0.1 & 92 & 10,245 & 4 & 98.6\% \\
+    \texttt{S4} 热点漂移 & 1,582 & 2,972 & 67 & 339.7 & 201 & 2,367 & $-2$ & 79.6\% \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\begin{table}[htbp]
+  \centering
+  \caption{请求生命周期关键阶段 p50 / p95 分位数（ms）}
+  \label{tab:lifecycle_pct}
+  \footnotesize
+  \setlength{\tabcolsep}{5pt}
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    负载与配置 & TTFT p50 & TTFT p95 & 排队 p95 & Prefill p95 & Decode p95 & 端到端 p95 \\
+    \midrule
+    \texttt{S3 C1024+4G} & 166 & 311 & 86 & 266 & 3,611 & 3,821 \\
+    \texttt{S3 C1024} 无扩展 & 169 & 371 & 0 & 290 & 4,102 & 4,314 \\
+    \texttt{S1} 长输入 & 4,337 & 4,977 & 3,087 & 2,469 & 3,087 & 7,429 \\
+    \texttt{S2} 长输出 & 148 & 186 & 0 & 121 & 10,320 & 10,443 \\
+    \texttt{S4} 热点漂移 & 277 & 2,300 & 1,862 & 528 & 4,379 & 5,960 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \begin{tikzpicture}
+    \begin{axis}[
+      xbar stacked,
+      width=0.88\textwidth,
+      height=5.2cm,
+      bar width=11pt,
+      xlabel={耗时（ms）},
+      symbolic y coords={S4,S2,S1,S3 无扩展,S3+4G},
+      ytick=data,
+      xmin=0, xmax=11200,
+      legend style={at={(0.5,1.06)},anchor=south,legend columns=4,draw=none,font=\small},
+      grid=major,
+      grid style={dashed,gray!25},
+      tick label style={font=\small},
+      label style={font=\small}
+    ]
+      \addplot+[fill=cslate!70,draw=none] coordinates {(50,S3+4G) (53,S3 无扩展) (715,S1) (46,S2) (67,S4)};
+      \addplot+[fill=camber!85,draw=none] coordinates {(12,S3+4G) (0,S3 无扩展) (1451.5,S1) (0.1,S2) (339.7,S4)};
+      \addplot+[fill=cred!80,draw=none] coordinates {(108,S3+4G) (132,S3 无扩展) (1832,S1) (92,S2) (201,S4)};
+      \addplot+[fill=cblue!80,draw=none] coordinates {(1601,S3+4G) (1744,S3 无扩展) (1868,S1) (10245,S2) (2367,S4)};
+      \legend{入口,排队,Prefill,Decode}
+    \end{axis}
+  \end{tikzpicture}
+  \caption{请求生命周期耗时构成}
+  \label{fig:lifecycle}
+\end{figure}
+
+由表~\ref{tab:lifecycle_mean}、表~\ref{tab:lifecycle_pct} 及图~\ref{fig:lifecycle} 可直接定位出四个关键事实：
+\begin{enumerate}
+  \item \textbf{常规与长输出场景的绝对主体是 Decode}：在 \texttt{S2}、\texttt{S3} 和 \texttt{S4} 中，Decode 阶段分别占端到端总耗时的 98.6\%、90.4\% 和 79.6\%。这意味着在非极端长输入场景下，提升系统吞吐与缩短整体响应时间的关键在于提高 Decode 批处理效率与算子带宽利用率。
+  \item \textbf{长输入场景的高 TTFT 由排队、Prefill 与入口共同推高}：\texttt{S1} 的 TTFT p50 高达 4,337\,ms，拆解后包含引擎排队 1.45\,s、Prefill 计算 1.83\,s 以及包含分词和 HTTP 解析在内的入口残差 0.72\,s。由于服务端 \texttt{max\_num\_batched\_tokens} 设为 8,192，8 路约 3,000\,token 的并发请求被切分为多个 chunk 依次执行，期间插入的 Decode 请求步长被迫拉长，导致 \texttt{S1} 的吐字间隔 ITL 从常规的约 26\,ms 恶化至 60.9\,ms。
+  \item \textbf{热点漂移场景的长尾延迟主要源自排队而非计算}：\texttt{S4} 的 TTFT p95 飙升至 2,300\,ms，但其中 Prefill 计算的 p95 仅为 528\,ms，真正占主导的是 1,862\,ms 的排队 p95。这说明尾延迟恶化的直接原因是显存不足引发抢占后，请求被踢回队列重新排队等待调度。
+  \item \textbf{CPU 内存扩展的收益同时作用于 Prefill 与 Decode}：对比 \texttt{S3} 的两组配置，开启 4\,GiB 扩展不仅将 Prefill 均值由 132\,ms 降至 108\,ms，还将 Decode 均值由 1,744\,ms 降至 1,601\,ms。原因在于前缀命中率提高后，重算次数大幅减少，Decode 阶段被重算任务打断的频率随之降低；其付出的代价仅是队头排队均值增加约 12\,ms。
+\end{enumerate}
